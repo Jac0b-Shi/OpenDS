@@ -1,9 +1,9 @@
 diff --git b/OPENDS-PATCH.md b/OPENDS-PATCH.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..df26f38619d96b778e5a20582cb36f993dac9035
+index 0000000000000000000000000000000000000000..fafe7618cea7bf2ab4a22ef1990c71008a900ecd
 --- /dev/null
 +++ b/OPENDS-PATCH.md
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,102 @@
 +# OpenDS USB profile patch
 +
 +Upstream: DualSenseClient/VIIPER v1.0.1, commit
@@ -52,6 +52,15 @@ index 0000000000000000000000000000000000000000..df26f38619d96b778e5a20582cb36f99
 +Edge profiles retain their prior scheduling. The host-facing USB server may
 +still return its cached frame after the endpoint interval expires.
 +
++Isochronous OUT transfers now reserve their USB frame window `[start, due)` in
++submission order, deliver PCM to the device at `start` (removing the full
++URB-duration delay on speaker and haptics audio while keeping pipelined URBs
++paced to the USB frame clock without queue bursts), and pace `RET_SUBMIT`
++completions to `due` in submission order. Unlinked future URBs are dropped
++before delivery. Client disconnect cancels pending URBs before the connection
++closes. Changing the microphone alternate setting flushes microphone PCM. Only
++a speaker alternate-setting change resets speaker and haptics subscribers.
++
 +## Auditable patch
 +
 +`vendor/opends-viiper.patch` applies to the upstream commit above. From an
@@ -89,11 +98,11 @@ index 0000000000000000000000000000000000000000..df26f38619d96b778e5a20582cb36f99
 +avoid a circular dependency on the DLL hash recorded here.
 +
 +<!-- BUILD-INFO:BEGIN -->
-+DLL SHA-256: `4ed67ddf8a09d7c26cd8d8cda3161622130eacb76b672e5edff2eaa4b1a421e4`
++DLL SHA-256: `5fd9e8b39c7175b0736b024779efd80e0d35e5f27a541ad609a08996cd0c9da4`
 +
-+Source SHA-256 (rules in build-info.json): `64e6b3854b57c15712189a295e2dec7f02e8182fd61d9a898c053839987533c4`
++Source SHA-256 (rules in build-info.json): `385afe89899c8098cb208473391e4f4d84051dabc01efe05da6107fd46c9d0a9`
 +
-+Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
++Toolchain: go version go1.27.3 windows/amd64; gcc.exe (Rev7, Built by MSYS2 project) 16.2.0.
 +
 +Independent forced rebuild matched: True.
 +<!-- BUILD-INFO:END -->
@@ -123,10 +132,46 @@ index 85a98bb10bf3d0fc03d95ce5173f4715a3cc832d..69cea3fb79186378bcf8fb1dadc9ae02
  	}
  	return out
 diff --git a/device/dualsense/audio_test.go b/device/dualsense/audio_test.go
-index 773ada799b9cbc5e9842eced5d960bca252a5a7f..cbfadd45b0a24e87971c344c95a23e5f87e00efc 100644
+index 773ada799b9cbc5e9842eced5d960bca252a5a7f..c983d4e070b94c4d27ae968d7004bd1b1d1c6ebe 100644
 --- a/device/dualsense/audio_test.go
 +++ b/device/dualsense/audio_test.go
-@@ -336,7 +336,11 @@ func TestMicrophoneQueueExactSize(t *testing.T) {
+@@ -219,8 +219,12 @@ func TestResetBarrierOnAltChange(t *testing.T) {
+ 	}
+ 
+ 	// Speaker alt 0 -> 1 fires exactly one barrier.
++	haptics, unsubHaptics := d.SubscribeHaptics()
++	defer unsubHaptics()
+ 	_, handled := d.HandleControl(0x01, 0x0B, 1, 1, 0, nil)
+ 	require.True(t, handled)
++	require.Len(t, haptics, 1)
++	require.True(t, (<-haptics).Reset)
+ 	select {
+ 	case ev := <-ch:
+ 		assert.True(t, ev.Reset)
+@@ -237,15 +241,15 @@ func TestResetBarrierOnAltChange(t *testing.T) {
+ 	default:
+ 	}
+ 
+-	// Mic alt 0 -> 1 fires as well.
++	// Opening and closing the mic flushes its own PCM only.
+ 	_, handled = d.HandleControl(0x01, 0x0B, 1, 2, 0, nil)
+ 	require.True(t, handled)
+-	select {
+-	case ev := <-ch:
+-		assert.True(t, ev.Reset)
+-	default:
+-		t.Fatal("no barrier on mic alt change")
+-	}
++	require.True(t, d.QueueMicrophonePCM(make([]byte, 192)))
++	require.NotNil(t, d.micBuffer)
++	d.setAltSetting(2, 0)
++	require.Nil(t, d.micBuffer)
++	require.Empty(t, ch)
++	require.Empty(t, haptics)
+ 
+ 	// Non-audio interface: no barrier.
+ 	_, handled = d.HandleControl(0x01, 0x0B, 1, 3, 0, nil)
+@@ -336,7 +340,11 @@ func TestMicrophoneQueueExactSize(t *testing.T) {
  		frame[i] = byte(i)
  	}
  	assert.True(t, d.QueueMicrophonePCM(frame))
@@ -139,7 +184,7 @@ index 773ada799b9cbc5e9842eced5d960bca252a5a7f..cbfadd45b0a24e87971c344c95a23e5f
  	assert.Equal(t, byte(0), d.popMicrophoneFrame()[0])
  }
  
-@@ -368,11 +372,17 @@ func TestMicrophoneServeOrderAndUnderrun(t *testing.T) {
+@@ -368,11 +376,17 @@ func TestMicrophoneServeOrderAndUnderrun(t *testing.T) {
  	}
  	require.True(t, d.QueueMicrophonePCM(first))
  	require.True(t, d.QueueMicrophonePCM(second))
@@ -158,7 +203,7 @@ index 773ada799b9cbc5e9842eced5d960bca252a5a7f..cbfadd45b0a24e87971c344c95a23e5f
  	got = d.HandleTransfer(ctx, 2, usbip.DirIn, nil)
  	for _, b := range got {
  		assert.Zero(t, b)
-@@ -385,12 +395,12 @@ func TestMicrophoneQueueDropsOldest(t *testing.T) {
+@@ -385,12 +399,12 @@ func TestMicrophoneQueueDropsOldest(t *testing.T) {
  	ctx := context.Background()
  	openMic(t, d)
  
@@ -173,7 +218,7 @@ index 773ada799b9cbc5e9842eced5d960bca252a5a7f..cbfadd45b0a24e87971c344c95a23e5f
  	got := d.HandleTransfer(ctx, 2, usbip.DirIn, nil)
  	assert.Equal(t, byte(8), got[0])
  }
-@@ -432,5 +442,8 @@ func TestMicrophoneFlushOnAltChange(t *testing.T) {
+@@ -432,5 +446,8 @@ func TestMicrophoneFlushOnAltChange(t *testing.T) {
  	third := make([]byte, 192)
  	third[0] = 0x33
  	require.True(t, d.QueueMicrophonePCM(third))
@@ -183,7 +228,7 @@ index 773ada799b9cbc5e9842eced5d960bca252a5a7f..cbfadd45b0a24e87971c344c95a23e5f
  	assert.Equal(t, third, d.HandleTransfer(ctx, 2, usbip.DirIn, nil))
  }
 diff --git a/device/dualsense/device.go b/device/dualsense/device.go
-index 37f532ee365ed86e761e816764ac97dd902466ba..8e4697feb26a973ee7f9181349969c27f3fa69ed 100644
+index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1cdc82e6b5 100644
 --- a/device/dualsense/device.go
 +++ b/device/dualsense/device.go
 @@ -41,6 +41,8 @@ type DualSense struct {
@@ -280,7 +325,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8e4697feb26a973ee7f9181349969c27
  				return raw
  			}
  			select {
-@@ -686,7 +693,7 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
+@@ -686,13 +693,11 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
  			// while closed but leaves queued Opus in place (up to
  			// ~80ms stale on reopen); the virtual device flushes
  			// instead.
@@ -289,6 +334,13 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8e4697feb26a973ee7f9181349969c27
  		}
  	}
  	d.mtx.Unlock()
+-	// Streaming generation change on either audio interface: subscribers
+-	// flush previous-generation PCM.
+-	if changed && (iface == 1 || iface == 2) {
++	if changed && iface == 1 {
+ 		d.fireSpeakerEvent(SpeakerEvent{Reset: true})
+ 		d.fireHapticsEvent(HapticsEvent{Reset: true})
+ 	}
 diff --git b/device/dualsense/microphone_buffer.go b/device/dualsense/microphone_buffer.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..39703027057043d09b42727a2059564adfc741c2
@@ -686,18 +738,24 @@ index e7c2576c3a03775f55cd4426af3d9ed6139a68dc..4fc2df8f2062790cc5175ee4de3032d5
  
  // rawInputReport returns the published snapshot, or nil when passthrough is
 diff --git a/device/isoc_framing_test.go b/device/isoc_framing_test.go
-index 9fb036964ad2a380789bc28e78be12c4961b1256..261921df69e2fda2bc17004c7630643dd226a3ce 100644
+index 9fb036964ad2a380789bc28e78be12c4961b1256..582707f8fc4051b55b946bd46e1bb45d8b9693c9 100644
 --- a/device/isoc_framing_test.go
 +++ b/device/isoc_framing_test.go
-@@ -2,6 +2,7 @@ package device_test
+@@ -2,9 +2,13 @@ package device_test
  
  import (
  	"context"
 +	"encoding/binary"
++	"io"
++	"net"
  	"testing"
  	"time"
  
-@@ -127,6 +128,83 @@ func TestIsocFramingKeepsStreamInSync(t *testing.T) {
++	"github.com/DualSenseClient/VIIPER/device/dualsense"
+ 	"github.com/DualSenseClient/VIIPER/internal/server/api"
+ 	"github.com/DualSenseClient/VIIPER/internal/server/api/handler"
+ 	"github.com/DualSenseClient/VIIPER/usbip"
+@@ -127,7 +131,312 @@ func TestIsocFramingKeepsStreamInSync(t *testing.T) {
  		assert.Equal(t, uint32(192), d.ActualLength, "packet %d must carry a full frame", i)
  	}
  
@@ -781,6 +839,235 @@ index 9fb036964ad2a380789bc28e78be12c4961b1256..261921df69e2fda2bc17004c7630643d
  	// Plain control + interrupt traffic on the same stream proves framing held.
  	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 0, nil, &setup))
  	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 4, nil, nil))
++
++	// Pipelined isochronous OUT URBs must deliver the first idle URB immediately
++	// at its reserved slot start (avoiding a full URB-duration delay), pace
++	// subsequent pipelined URBs to their own slot start (preventing queue bursts),
++	// and pace host RET_SUBMIT completions to each slot end in submission order.
++	speakerDevice, ok := b.Devices()[0].(*dualsense.DualSense)
++	require.True(t, ok)
++	speakerCh, unsub := speakerDevice.SubscribeSpeaker()
++	defer unsub()
++	const outURBs = 2
++	const outPktsPerURB = 30
++	const outPktBytes = 384
++	startOut := time.Now()
++	require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
++	type timedSpeakerEv struct {
++		ev dualsense.SpeakerEvent
++		at time.Duration
++	}
++	deliveredCh := make(chan timedSpeakerEv, outURBs)
++	stopCapture := make(chan struct{})
++	captureDone := make(chan struct{})
++	go func() {
++		defer close(captureDone)
++		for i := 0; i < outURBs; i++ {
++			select {
++			case ev := <-speakerCh:
++				deliveredCh <- timedSpeakerEv{ev: ev, at: time.Since(startOut)}
++			case <-stopCapture:
++				return
++			}
++		}
++	}()
++	for i := uint32(0); i < outURBs; i++ {
++		payload := make([]byte, outPktsPerURB*outPktBytes)
++		payload[0] = byte(0xA0 + i)
++		cmd := usbip.CmdSubmit{
++			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 20000 + i, Dir: usbip.DirOut, Ep: 1},
++			TransferBufferLen: uint32(len(payload)),
++			NumberOfPackets:   outPktsPerURB,
++		}
++		require.NoError(t, cmd.Write(imp.Conn))
++		_, err := imp.Conn.Write(payload)
++		require.NoError(t, err)
++		descriptors := make([]byte, outPktsPerURB*16)
++		for j := uint32(0); j < outPktsPerURB; j++ {
++			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
++			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
++		}
++		_, err = imp.Conn.Write(descriptors)
++		require.NoError(t, err)
++	}
++	var deliveryTimes [outURBs]time.Duration
++	for i := 0; i < outURBs; i++ {
++		select {
++		case got := <-deliveredCh:
++			deliveryTimes[i] = got.at
++			require.False(t, got.ev.Reset)
++			require.Len(t, got.ev.PCM, outPktsPerURB*outPktBytes)
++			require.Equal(t, byte(0xA0+i), got.ev.PCM[0], "isochronous OUT payloads must arrive in submission order")
++		case <-time.After(150 * time.Millisecond):
++			close(stopCapture)
++			<-captureDone
++			t.Fatalf("isochronous OUT payload %d did not arrive in time", i)
++		}
++	}
++	<-captureDone
++	assert.Less(t, deliveryTimes[0], 20*time.Millisecond, "first idle 30ms OUT URB must deliver immediately at slot start")
++	assert.GreaterOrEqual(t, deliveryTimes[1]-deliveryTimes[0], 20*time.Millisecond, "second pipelined 30ms OUT URB must wait for its reserved slot start instead of bursting")
++	assert.Less(t, deliveryTimes[1], 55*time.Millisecond, "second OUT URB must deliver before its 60ms slot completion")
++	for i := 0; i < outURBs; i++ {
++		header := make([]byte, 48)
++		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
++		require.Equal(t, uint32(20000+i), binary.BigEndian.Uint32(header[4:8]), "isochronous OUT completions must finish in submission order")
++		require.Equal(t, uint32(outPktsPerURB*outPktBytes), binary.BigEndian.Uint32(header[24:28]))
++		descriptors := make([]byte, outPktsPerURB*16)
++		require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
++	}
++	assert.GreaterOrEqual(t, time.Since(startOut), 55*time.Millisecond, "60 OUT frames must still pace host RET_SUBMIT completions")
++
++	// Unlinking a future pipelined OUT URB before its reserved slot start must
++	// suppress both device delivery and RET_SUBMIT, returning only RET_UNLINK.
++	for i := uint32(0); i < 2; i++ {
++		payload := make([]byte, outPktsPerURB*outPktBytes)
++		payload[0] = byte(0xB0 + i)
++		cmd := usbip.CmdSubmit{
++			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 21000 + i, Dir: usbip.DirOut, Ep: 1},
++			TransferBufferLen: uint32(len(payload)),
++			NumberOfPackets:   outPktsPerURB,
++		}
++		require.NoError(t, cmd.Write(imp.Conn))
++		_, err := imp.Conn.Write(payload)
++		require.NoError(t, err)
++		descriptors := make([]byte, outPktsPerURB*16)
++		for j := uint32(0); j < outPktsPerURB; j++ {
++			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
++			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
++		}
++		_, err = imp.Conn.Write(descriptors)
++		require.NoError(t, err)
++	}
++	unlink := usbip.CmdUnlink{
++		Basic:        usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 21099},
++		UnlinkSeqnum: 21001,
++	}
++	require.NoError(t, unlink.Write(imp.Conn))
++	select {
++	case ev := <-speakerCh:
++		require.Equal(t, byte(0xB0), ev.PCM[0], "first URB must still deliver")
++	case <-time.After(100 * time.Millisecond):
++		t.Fatal("first URB did not deliver")
++	}
++	// Expect RET_UNLINK (21099) and RET_SUBMIT (21000), never RET_SUBMIT (21001).
++	var sawUnlink, sawFirstRet bool
++	for !(sawUnlink && sawFirstRet) {
++		header := make([]byte, 48)
++		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
++		cmdCode := binary.BigEndian.Uint32(header[0:4])
++		seq := binary.BigEndian.Uint32(header[4:8])
++		switch cmdCode {
++		case usbip.RetUnlinkCode:
++			require.Equal(t, uint32(21099), seq)
++			sawUnlink = true
++		case usbip.RetSubmitCode:
++			require.Equal(t, uint32(21000), seq, "unlinked URB 21001 must not emit RET_SUBMIT")
++			descriptors := make([]byte, outPktsPerURB*16)
++			require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
++			sawFirstRet = true
++		default:
++			t.Fatalf("unexpected reply cmd 0x%x seq %d", cmdCode, seq)
++		}
++	}
++	select {
++	case ev := <-speakerCh:
++		t.Fatalf("unlinked URB 21001 must not deliver PCM (got first byte 0x%02x)", ev.PCM[0])
++	case <-time.After(50 * time.Millisecond):
++	}
++	// Follow-up control transfer past 21001's 60ms deadline proves no late
++	// duplicate RET_SUBMIT(21001) appeared on the wire.
++	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 0, nil, &setup))
++	require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
++
++	// SET_INTERFACE must fence old pipelined OUT workers before publishing Reset,
++	// retire still-pending URBs with -ECONNRESET, and prevent stale PCM from
++	// delivering into the reopened stream.
++	for i := uint32(0); i < 2; i++ {
++		payload := make([]byte, outPktsPerURB*outPktBytes)
++		payload[0] = byte(0xC0 + i)
++		cmd := usbip.CmdSubmit{
++			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 22000 + i, Dir: usbip.DirOut, Ep: 1},
++			TransferBufferLen: uint32(len(payload)),
++			NumberOfPackets:   outPktsPerURB,
++		}
++		require.NoError(t, cmd.Write(imp.Conn))
++		_, err := imp.Conn.Write(payload)
++		require.NoError(t, err)
++		descriptors := make([]byte, outPktsPerURB*16)
++		for j := uint32(0); j < outPktsPerURB; j++ {
++			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
++			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
++		}
++		_, err = imp.Conn.Write(descriptors)
++		require.NoError(t, err)
++	}
++	// Send SET_INTERFACE (interface 1, alt 1 -> open/re-alternate speaker) right after queueing.
++	openSpk := usbip.CmdSubmit{
++		Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 22099, Dir: usbip.DirOut, Ep: 0},
++		Setup: [8]byte{0x01, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
++	}
++	require.NoError(t, openSpk.Write(imp.Conn))
++	// Expect aborted RET_SUBMITs for 22000 and 22001 (status -104) before SET_INTERFACE (22099).
++	var sawResetRet bool
++	aborted := 0
++	for !sawResetRet {
++		header := make([]byte, 48)
++		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
++		require.Equal(t, uint32(usbip.RetSubmitCode), binary.BigEndian.Uint32(header[0:4]))
++		seq := binary.BigEndian.Uint32(header[4:8])
++		status := int32(binary.BigEndian.Uint32(header[20:24]))
++		switch seq {
++		case 22000, 22001:
++			require.Equal(t, int32(-104), status, "SET_INTERFACE must retire pending OUT URB %d with -ECONNRESET", seq)
++			descriptors := make([]byte, outPktsPerURB*16)
++			require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
++			aborted++
++		case 22099:
++			require.Zero(t, status)
++			require.Equal(t, 2, aborted, "pending OUT URBs must retire before SET_INTERFACE completes")
++			sawResetRet = true
++		default:
++			t.Fatalf("unexpected RET_SUBMIT seq %d", seq)
++		}
++	}
++	// Drain up to Reset and verify no stale 0xC1 PCM arrives after Reset.
++	sawResetEv := false
++	for !sawResetEv {
++		select {
++		case ev := <-speakerCh:
++			if ev.Reset {
++				sawResetEv = true
++			} else {
++				require.NotEqual(t, byte(0xC1), ev.PCM[0], "fenced future URB 0xC1 must not deliver")
++			}
++		case <-time.After(150 * time.Millisecond):
++			t.Fatal("expected speaker Reset event from SET_INTERFACE")
++		}
++	}
++	select {
++	case ev := <-speakerCh:
++		t.Fatalf("stale PCM delivered after SET_INTERFACE reset (reset=%v, first=0x%02x)", ev.Reset, ev.PCM[0])
++	case <-time.After(60 * time.Millisecond):
++	}
++	t.Run("disconnect with a pending isochronous OUT", func(t *testing.T) {
++		// Half-close so we can still detect a spurious abort reply on the wire.
++		const packets = 64
++		cmd := usbip.CmdSubmit{
++			Basic:           usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 23000, Dir: usbip.DirOut, Ep: 1},
++			NumberOfPackets: packets,
++		}
++		require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
++		require.NoError(t, cmd.Write(imp.Conn))
++		_, err := imp.Conn.Write(make([]byte, packets*16))
++		require.NoError(t, err)
++		require.NoError(t, imp.Conn.(*net.TCPConn).CloseWrite())
++		var reply [1]byte
++		n, err := imp.Conn.Read(reply[:])
++		require.Zero(t, n)
++		require.ErrorIs(t, err, io.EOF)
++	})
+ }
 diff --git a/go.mod b/go.mod
 index 4a9bad22c05354bd29a5382a064fd67484943ef9..146af925ec48cb730fe25307cd51379627aa07d1 100644
 --- a/go.mod
@@ -854,20 +1141,84 @@ index 8e8cbed97d7bddac0a024b6217e06e544133757e..08f51f7d6e3dcee10dfdd8b5e6445baf
  }
  
  func mixedEndpointDescriptor() *usbdesc.Descriptor {
+diff --git a/internal/server/usb/isoc_pacing_test.go b/internal/server/usb/isoc_pacing_test.go
+index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441bf718051 100644
+--- a/internal/server/usb/isoc_pacing_test.go
++++ b/internal/server/usb/isoc_pacing_test.go
+@@ -70,3 +70,36 @@ func TestIsocPacerCancelsOnContext(t *testing.T) {
+ 	assert.False(t, p.wait(ctx, 100), "cancelled wait must report false")
+ 	assert.Less(t, time.Since(start), 500*time.Millisecond, "cancellation must release promptly")
+ }
++
++// Synchronous slot reservation must assign contiguous [start, due) windows in
++// submission order: the first idle URB starts immediately while pipelined URBs
++// deliver at the start of their reserved slot and complete at its end.
++func TestIsocPacerReserveSerializesSlots(t *testing.T) {
++	var p isocPacer
++	base := time.Now()
++	s1, d1 := p.reserveWindowAt(base, 10)
++	s2, d2 := p.reserveWindowAt(base, 10)
++	assert.Equal(t, base, s1, "first idle slot must start immediately")
++	assert.Equal(t, 10*time.Millisecond, d1.Sub(s1), "first slot must reserve 10 frames from start")
++	assert.Equal(t, d1, s2, "second pipelined slot must start when first slot completes")
++	assert.Equal(t, 10*time.Millisecond, d2.Sub(s2), "second slot must advance by 10 frames")
++	require.True(t, waitUntil(context.Background(), d1))
++	require.True(t, waitUntil(context.Background(), d2))
++	assert.GreaterOrEqual(t, time.Since(base), 18*time.Millisecond, "20 reserved frames must still pace completions")
++}
++
++// Two late OUT URBs arriving after the previous slot already elapsed must
++// re-anchor the first to now and space the second by a full slot duration so
++// back-to-back late arrivals cannot burst into the feeder queue.
++func TestIsocPacerReserveWindowPreventsLateBurst(t *testing.T) {
++	var p isocPacer
++	base := time.Now()
++	_, d1 := p.reserveWindowAt(base, 10)
++	late := d1.Add(9900 * time.Microsecond)
++	s2, d2 := p.reserveWindowAt(late, 10)
++	s3, d3 := p.reserveWindowAt(late, 10)
++	assert.Equal(t, late, s2, "first late URB should anchor at arrival time")
++	assert.Equal(t, 10*time.Millisecond, s3.Sub(s2), "second late URB must be spaced by a full 10ms slot")
++	assert.Equal(t, 10*time.Millisecond, d2.Sub(s2))
++	assert.Equal(t, 10*time.Millisecond, d3.Sub(s3))
++}
 diff --git a/internal/server/usb/server.go b/internal/server/usb/server.go
-index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf4110733d91dc19 100644
+index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb81c6efb52 100644
 --- a/internal/server/usb/server.go
 +++ b/internal/server/usb/server.go
-@@ -611,7 +611,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -604,19 +604,26 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 	}
+ 
+ 	stopUnblockRead := context.AfterFunc(ctx, func() {
+-		_ = conn.SetReadDeadline(time.Now())
++		_ = conn.SetDeadline(time.Now())
+ 	})
+ 	defer stopUnblockRead()
+ 
++	var workers sync.WaitGroup
++	defer func() {
++		// Bound in-flight writes and the final batch flush on a stalled peer.
++		_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
++		workers.Wait()
++	}()
++	connCtx, connCancel := context.WithCancel(ctx)
++	defer connCancel()
++
  	var writeMu sync.Mutex
  	var retOut bytes.Buffer
  	retOut.Grow(retSubmitHeaderSize)
 -	writeRet := func(seq, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32) error {
-+	writeRet := func(seq, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
- 		writeMu.Lock()
- 		defer writeMu.Unlock()
+-		writeMu.Lock()
+-		defer writeMu.Unlock()
++	writeRetLocked := func(seq uint32, status int32, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
  		ret := usbip.RetSubmit{
-@@ -635,7 +635,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 			Basic:           usbip.HeaderBasic{Command: usbip.RetSubmitCode, Seqnum: seq, Devid: 0, Dir: 0, Ep: 0},
+-			Status:          0,
++			Status:          status,
+ 			ActualLength:    actualLen,
+ 			StartFrame:      0,
+ 			NumberOfPackets: nPkts,
+@@ -635,7 +642,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			}
  		}
  		if nPkts > 0 {
@@ -876,17 +1227,99 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
  				return fmt.Errorf("write RET_SUBMIT iso descriptors: %w", err)
  			}
  		}
-@@ -662,6 +662,9 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -646,16 +653,47 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 		}
+ 		return nil
+ 	}
++	writeRet := func(seq, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
++		writeMu.Lock()
++		defer writeMu.Unlock()
++		return writeRetLocked(seq, 0, actualLen, respData, flush, nPkts, isoReq, isoActualTotal, packetActuals)
++	}
  
- 	// One frame clock per isochronous endpoint, shared by concurrent URBs.
- 	var isocPacers sync.Map // uint32 (ep) -> *isocPacer
-+	// The read loop owns this map. Multi-packet IN URBs must consume contiguous
-+	// audio in submission order, not interleave their packets across goroutines.
++	type pendingUrb struct {
++		cancel    context.CancelFunc
++		deliverMu sync.Mutex
++		unlinked  bool
++	}
+ 	var pendingMu sync.Mutex
+-	pending := map[uint32]context.CancelFunc{}
+-	defer func() {
++	pending := map[uint32]*pendingUrb{}
++
++	type isocOutStream struct {
++		ctx          context.Context
++		cancel       context.CancelFunc
++		deliverTail  <-chan struct{}
++		completeTail <-chan struct{}
++	}
++	// The read loop owns these maps. Multi-packet IN URBs must consume contiguous
++	// audio in submission order, and paced OUT deliveries and completions must
++	// finish in submission order.
 +	isocInTail := make(map[uint32]<-chan struct{})
++	isocOutStreams := make(map[uint32]*isocOutStream)
++
++	// completePendingRet atomically claims pending[seq] and emits RET_SUBMIT
++	// under writeMu so CMD_UNLINK can never emit a racing RET_UNLINK(0) ahead
++	// of RET_SUBMIT or double-reply for the same sequence number.
++	completePendingRet := func(seq uint32, status int32, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
++		writeMu.Lock()
++		defer writeMu.Unlock()
+ 		pendingMu.Lock()
+-		for _, cancel := range pending {
+-			cancel()
+-		}
++		_, stillPending := pending[seq]
++		delete(pending, seq)
+ 		pendingMu.Unlock()
+-	}()
++		if !stillPending || connCtx.Err() != nil {
++			return nil
++		}
++		return writeRetLocked(seq, status, actualLen, respData, flush, nPkts, isoReq, isoActualTotal, packetActuals)
++	}
  
- 	var outPayloadScratch []byte
+ 	var respMu sync.Mutex
+ 	lastInResp := map[uint32][]byte{}
+@@ -715,8 +753,12 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 		if cmd == usbip.CmdUnlinkCode {
+ 			unlinkSeq := binary.BigEndian.Uint32(hdr[urbHdrOffsetUnlink : urbHdrOffsetUnlink+4])
+ 			s.logger.Debug("USBIP_CMD_UNLINK", "seq", seq, "unlink", unlinkSeq)
++			// Hold writeMu across claim + delivery fence + RET_UNLINK write so
++			// RET_UNLINK(0) can never overtake RET_SUBMIT on the wire and a
++			// cancelled OUT URB cannot deliver PCM after RET_UNLINK is sent.
++			writeMu.Lock()
+ 			pendingMu.Lock()
+-			cancel, found := pending[unlinkSeq]
++			entry, found := pending[unlinkSeq]
+ 			if found {
+ 				delete(pending, unlinkSeq)
+ 			}
+@@ -725,11 +767,13 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 			// status 0 means it already completed normally.
+ 			status := int32(0)
+ 			if found {
+-				cancel()
++				entry.cancel()
++				entry.deliverMu.Lock()
++				entry.unlinked = true
++				entry.deliverMu.Unlock()
+ 				status = errConnReset
+ 			}
+ 			ret := usbip.RetUnlink{Basic: usbip.HeaderBasic{Command: usbip.RetUnlinkCode, Seqnum: seq, Devid: 0, Dir: 0, Ep: 0}, Status: status}
+-			writeMu.Lock()
+ 			_ = ret.Write(writer)
+ 			if bw != nil {
+ 				_ = bw.Flush()
+@@ -780,21 +824,42 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 		isoc := isIsochronousEndpoint(dev.GetDescriptor(), ep, dir)
  
-@@ -786,15 +789,34 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 		if dir == usbip.DirIn && ep != 0 {
+-			urbCtx, urbCancel := context.WithCancel(ctx)
++			urbCtx, urbCancel := context.WithCancel(connCtx)
+ 			pendingMu.Lock()
+-			pending[seq] = urbCancel
++			pending[seq] = &pendingUrb{cancel: urbCancel}
  			pendingMu.Unlock()
  			interval := endpointInterval(dev.GetDescriptor(), ep)
  			var pacer *isocPacer
@@ -900,7 +1333,9 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
 +				isocInTail[ep] = completed
  			}
  
++			workers.Add(1)
  			go func(seq, ep, dir uint32, nPkts uint32, isoReq []byte) {
++				defer workers.Done()
  				defer urbCancel()
 +				if completed != nil {
 +					defer close(completed)
@@ -921,7 +1356,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
  					// Isochronous IN: one packet per USB frame. Each packet is a
  					// separate service opportunity, so the device is asked once
  					// per frame and the reply is held until that frame elapses.
-@@ -809,6 +831,10 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -809,6 +874,10 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  						if urbCtx.Err() != nil {
  							return
  						}
@@ -932,25 +1367,172 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
  						respData = append(respData, part...)
  					}
  				} else {
-@@ -850,7 +876,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
- 				delete(pending, seq)
- 				pendingMu.Unlock()
+@@ -846,11 +915,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 					}
+ 				}
  
+-				pendingMu.Lock()
+-				delete(pending, seq)
+-				pendingMu.Unlock()
+-
 -				if err := writeRet(seq, uint32(len(respData)), respData, true, nPkts, isoReq, uint32(len(respData))); err != nil {
-+				if err := writeRet(seq, uint32(len(respData)), respData, true, nPkts, isoReq, uint32(len(respData)), packetActuals); err != nil {
++				if err := completePendingRet(seq, 0, uint32(len(respData)), respData, true, nPkts, isoReq, uint32(len(respData)), packetActuals); err != nil {
  					if isClientDisconnect(err) {
  						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
  					} else {
-@@ -887,7 +913,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -861,41 +926,132 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 			continue
+ 		}
+ 
+-		// Isochronous OUT is paced to the USB frame clock like isochronous IN:
+-		// the host must not be able to flush a whole audio buffer at CPU speed.
+-		// The completion is deferred so the read loop keeps accepting
+-		// pipelined URBs; the device sees each payload when its frame arrives.
++		// Isochronous OUT reserves its USB frame window [start, due) in submission
++		// order, delivers PCM to the device at the slot start (removing a full
++		// URB-duration delay without bursting pipelined URBs into the feeder), and
++		// paces RET_SUBMIT completions to the slot end in submission order.
+ 		if isoc && dir == usbip.DirOut && ep != 0 && nPkts > 0 {
+ 			p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
+ 			pacer := p.(*isocPacer)
+-			// The payload aliases the reusable read scratch buffer, so the
+-			// deferred completion needs its own copy.
++			stream, ok := isocOutStreams[ep]
++			if !ok {
++				stCtx, stCancel := context.WithCancel(connCtx)
++				stream = &isocOutStream{ctx: stCtx, cancel: stCancel}
++				isocOutStreams[ep] = stream
++			}
++			// The payload aliases the reusable read scratch buffer, so copy it
++			// before returning to the read loop.
+ 			payloadCopy := append([]byte(nil), outPayload...)
+-			urbCtx, urbCancel := context.WithCancel(ctx)
++			xferLen := uint32(len(payloadCopy))
++			start, due := pacer.reserveWindow(nPkts)
++			prevDeliver := stream.deliverTail
++			delivered := make(chan struct{})
++			stream.deliverTail = delivered
++			previous := stream.completeTail
++			completed := make(chan struct{})
++			stream.completeTail = completed
++			streamCtx := stream.ctx
++			urbCtx, urbCancel := context.WithCancel(streamCtx)
++			entry := &pendingUrb{cancel: urbCancel}
+ 			pendingMu.Lock()
+-			pending[seq] = urbCancel
++			pending[seq] = entry
+ 			pendingMu.Unlock()
+-			go func(seq uint32, outPayload []byte, nPkts uint32, isoReq []byte) {
++			workers.Add(1)
++			go func(seq, ep, dir, xferLen, nPkts uint32, payloadCopy, isoReq []byte, start, due time.Time, streamCtx context.Context, entry *pendingUrb, prevDeliver <-chan struct{}, delivered chan struct{}, previous <-chan struct{}, completed chan struct{}) {
++				defer workers.Done()
++				defer close(completed)
+ 				defer urbCancel()
+-				if !pacer.wait(urbCtx, nPkts) {
++				deliveredClosed := false
++				closeDelivered := func() {
++					if !deliveredClosed {
++						deliveredClosed = true
++						close(delivered)
++					}
++				}
++				defer closeDelivered()
++
++				pacedStart := waitUntil(urbCtx, start)
++				// Even a cancelled URB must wait for its predecessor's delivery
++				// before releasing its successor so PCM never arrives out of order.
++				if prevDeliver != nil {
++					<-prevDeliver
++				}
++				if pacedStart && urbCtx.Err() == nil {
++					entry.deliverMu.Lock()
++					if !entry.unlinked && urbCtx.Err() == nil {
++						_ = s.processSubmit(urbCtx, dev, ep, dir, nil, payloadCopy)
++					}
++					entry.deliverMu.Unlock()
++				}
++				closeDelivered()
++
++				paced := waitUntil(urbCtx, due)
++				// Even a cancelled URB must wait for its predecessor before
++				// releasing its successor so RET_SUBMIT completions stay ordered.
++				if previous != nil {
++					<-previous
++				}
++				if connCtx.Err() != nil {
++					pendingMu.Lock()
++					delete(pending, seq)
++					pendingMu.Unlock()
+ 					return
+ 				}
+-				if urbCtx.Err() != nil {
++				if paced && urbCtx.Err() == nil {
++					if err := completePendingRet(seq, 0, xferLen, nil, true, nPkts, isoReq, xferLen, nil); err != nil {
++						if isClientDisconnect(err) {
++							s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
++						} else {
++							s.logger.Error("write async RET_SUBMIT", "seq", seq, "error", err)
++						}
++					}
++					return
++				}
++				if streamCtx.Err() != nil {
++					// Aborted by SET_INTERFACE while still pending (not unlinked):
++					// retire the URB cleanly with -ECONNRESET before the reset replies.
++					if err := completePendingRet(seq, errConnReset, 0, nil, true, nPkts, isoReq, 0, nil); err != nil {
++						if isClientDisconnect(err) {
++							s.logger.Debug("URB abort completion after disconnect", "seq", seq, "error", err)
++						} else {
++							s.logger.Error("write aborted RET_SUBMIT", "seq", seq, "error", err)
++						}
++					}
+ 					return
+ 				}
+-				_ = s.processSubmit(urbCtx, dev, ep, dir, nil, outPayload)
  				pendingMu.Lock()
  				delete(pending, seq)
  				pendingMu.Unlock()
 -				if err := writeRet(seq, uint32(len(outPayload)), nil, true, nPkts, isoReq, uint32(len(outPayload))); err != nil {
-+				if err := writeRet(seq, uint32(len(outPayload)), nil, true, nPkts, isoReq, uint32(len(outPayload)), nil); err != nil {
- 					if isClientDisconnect(err) {
- 						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
- 					} else {
-@@ -907,17 +933,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+-					if isClientDisconnect(err) {
+-						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
+-					} else {
+-						s.logger.Error("write async RET_SUBMIT", "seq", seq, "error", err)
++			}(seq, ep, dir, xferLen, nPkts, payloadCopy, isoReq, start, due, streamCtx, entry, prevDeliver, delivered, previous, completed)
++			continue
++		}
++
++		// Fence and reset per-endpoint isochronous OUT workers on SET_INTERFACE
++		// before forwarding the control transfer so old PCM can never land after
++		// the reset and un-unlinked URBs retire cleanly with -ECONNRESET.
++		if ep == 0 && len(setup) == 8 && setup[0] == 0x01 && setup[1] == 0x0b {
++			ifaceNum := setup[4]
++			for _, iface := range dev.GetDescriptor().Interfaces {
++				if iface.Descriptor.BInterfaceNumber != ifaceNum {
++					continue
++				}
++				for _, epDesc := range iface.Endpoints {
++					if epDesc.BMAttributes&0x03 == 0x01 && epDesc.BEndpointAddress&0x80 == 0 {
++						outEp := uint32(epDesc.BEndpointAddress & 0x7f)
++						if st, ok := isocOutStreams[outEp]; ok {
++							st.cancel()
++							if st.deliverTail != nil {
++								<-st.deliverTail
++							}
++							if st.completeTail != nil {
++								<-st.completeTail
++							}
++							delete(isocOutStreams, outEp)
++						}
++						isocPacers.Delete(outEp)
+ 					}
+ 				}
+-			}(seq, payloadCopy, nPkts, isoReq)
+-			continue
++			}
+ 		}
+ 
+ 		// EP0 and non-isochronous OUT transfers never block and are handled in order.
+@@ -907,17 +1063,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			isoActual = uint32(len(outPayload))
  			respData = nil
  		}
@@ -974,7 +1556,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
  	out := make([]byte, len(tmpl))
  	copy(out, tmpl)
  	remaining := actualTotal
-@@ -925,12 +952,15 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
+@@ -925,12 +1082,15 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
  		o := i * isoDescSize
  		reqLen := binary.BigEndian.Uint32(out[o+4 : o+8])
  		actual := reqLen
@@ -992,11 +1574,309 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b0252dceb70deca7525f782edf411073
  	}
  	return out
  }
+@@ -990,27 +1150,64 @@ type isocPacer struct {
+ 	last time.Time
+ }
+ 
+-// wait blocks until nPackets USB frames have elapsed since the previous
+-// reservation, or until ctx is cancelled. Returns false when cancelled.
+-func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
++// reserveWindowAt claims nPackets USB frame slots relative to now, returning
++// the slot start (when payload delivery begins) and the wall-clock deadline
++// when those frames complete. When the host fell behind the previous slot end,
++// anchoring start to now keeps consecutive late arrivals spaced by d instead
++// of bursting two payloads back-to-back.
++func (p *isocPacer) reserveWindowAt(now time.Time, nPackets uint32) (time.Time, time.Time) {
+ 	if nPackets == 0 {
+-		return true
++		return time.Time{}, time.Time{}
++	}
++	d := time.Duration(nPackets) * usbFrameInterval
++	p.mu.Lock()
++	start := p.last
++	if start.IsZero() || now.After(start) {
++		start = now
++	}
++	due := start.Add(d)
++	p.last = due
++	p.mu.Unlock()
++	return start, due
++}
++
++// reserveWindow claims the next nPackets USB frame slots in submission order
++// and returns the [start, due) window for delivery and completion.
++func (p *isocPacer) reserveWindow(nPackets uint32) (time.Time, time.Time) {
++	return p.reserveWindowAt(time.Now(), nPackets)
++}
++
++// reserveAt claims nPackets USB frame slots relative to now, returning the
++// wall-clock deadline when those frames complete.
++func (p *isocPacer) reserveAt(now time.Time, nPackets uint32) time.Time {
++	if nPackets == 0 {
++		return time.Time{}
+ 	}
+ 	d := time.Duration(nPackets) * usbFrameInterval
+ 	p.mu.Lock()
+-	now := time.Now()
+ 	start := p.last
+ 	if start.IsZero() || now.Sub(start) >= d {
+ 		// Idle (or backlogged by more than this URB's own duration): this
+-		// URB is due immediately and anchors the next frame slot.
++		// URB anchors the next frame slot from now.
+ 		start = now
+-	} else {
+-		start = p.last
+ 	}
+-	p.last = start.Add(d)
++	due := start.Add(d)
++	p.last = due
+ 	p.mu.Unlock()
++	return due
++}
+ 
+-	wait := time.Until(start.Add(d))
++// reserve claims the next nPackets USB frame slots in submission order and
++// returns the wall-clock deadline when those frames complete.
++func (p *isocPacer) reserve(nPackets uint32) time.Time {
++	return p.reserveAt(time.Now(), nPackets)
++}
++
++func waitUntil(ctx context.Context, due time.Time) bool {
++	if due.IsZero() {
++		return true
++	}
++	wait := time.Until(due)
+ 	if wait <= 0 {
+ 		return true
+ 	}
+@@ -1024,6 +1221,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
+ 	}
+ }
+ 
++// wait blocks until nPackets USB frames have elapsed since the previous
++// reservation, or until ctx is cancelled. Returns false when cancelled.
++func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
++	return waitUntil(ctx, p.reserve(nPackets))
++}
++
+ // isClientDisconnect tests whether an error represents a normal client
+ // disconnect (EOF, ECONNRESET, broken pipe, or the Windows WSAECONNRESET
+ // translated error). We treat those as normal client disconnects and log
+@@ -1032,7 +1235,7 @@ func isClientDisconnect(err error) bool {
+ 	if err == nil {
+ 		return false
+ 	}
+-	if errors.Is(err, io.EOF) {
++	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+ 		return true
+ 	}
+ 	var opErr *net.OpError
+@@ -1045,7 +1248,7 @@ func isClientDisconnect(err error) bool {
+ 		}
+ 	}
+ 	e := strings.ToLower(err.Error())
+-	if strings.Contains(e, "connection reset by peer") || strings.Contains(e, "forcibly closed") || strings.Contains(e, "an existing connection was forcibly closed") || strings.Contains(e, "aborted") {
++	if strings.Contains(e, "connection reset by peer") || strings.Contains(e, "forcibly closed") || strings.Contains(e, "use of closed network connection") || strings.Contains(e, "aborted") {
+ 		return true
+ 	}
+ 	return false
 diff --git a/lib/viiper/dualsense.go b/lib/viiper/dualsense.go
-index 4c250f56bd42478c8825d5ef3196ee7f40163e60..bade85ab20415b11951aaff87a74044e5f3aa89f 100644
+index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d97010f89876a 100644
 --- a/lib/viiper/dualsense.go
 +++ b/lib/viiper/dualsense.go
-@@ -616,6 +616,34 @@ func SetDualSenseMicrophonePCM(handle C.DSDeviceHandle, data *C.uint8_t, length
+@@ -391,26 +391,101 @@ func SetDualSenseOutputCallback(handle C.DSDeviceHandle, cb C.DSOutputCallback)
+ 	return true
+ }
+ 
+-// dsAudioUnsubs tracks lib speaker-stream subscriptions per device handle
+-// so re-registering replaces the old pumps and removal stops them.
+-var (
+-	dsAudioUnsubs   = map[deviceHandle]func(){}
+-	dsAudioUnsubsMu sync.Mutex
+-)
+-
+-func clearDSAudioSub(h deviceHandle) {
+-	dsAudioUnsubsMu.Lock()
+-	defer dsAudioUnsubsMu.Unlock()
+-	if unsub, ok := dsAudioUnsubs[h]; ok {
+-		unsub()
+-		delete(dsAudioUnsubs, h)
+-	}
++// dsSpeakerSub multiplexes PCM and stream-reset events for one device handle
++// through a single SubscribeSpeaker() channel and goroutine so on_reset and
++// on_audio always execute in strict USB submission order.
++type dsSpeakerSub struct {
++	mu      sync.Mutex
++	audioCb C.DSAudioCallback
++	resetCb C.DSSpeakerResetCallback
++	unsub   func()
++	done    chan struct{}
+ }
+ 
+-func trackDSAudioSub(h deviceHandle, unsub func()) {
+-	dsAudioUnsubsMu.Lock()
+-	defer dsAudioUnsubsMu.Unlock()
+-	dsAudioUnsubs[h] = unsub
++var (
++	dsSpeakerSubs   = map[deviceHandle]*dsSpeakerSub{}
++	dsSpeakerSubsMu sync.Mutex
++)
++
++func updateDSSpeakerSub(handle C.DSDeviceHandle, dsDevice *dualsense.DualSense, setAudio bool, audioCb C.DSAudioCallback, setReset bool, resetCb C.DSSpeakerResetCallback) {
++	h := deviceHandle(handle)
++	dsSpeakerSubsMu.Lock()
++	sub, exists := dsSpeakerSubs[h]
++	if !exists {
++		if (setAudio && audioCb == nil) || (setReset && resetCb == nil) {
++			dsSpeakerSubsMu.Unlock()
++			return
++		}
++		ch, unsub := dsDevice.SubscribeSpeaker()
++		sub = &dsSpeakerSub{
++			unsub: unsub,
++			done:  make(chan struct{}),
++		}
++		if setAudio {
++			sub.audioCb = audioCb
++		}
++		if setReset {
++			sub.resetCb = resetCb
++		}
++		dsSpeakerSubs[h] = sub
++		dsSpeakerSubsMu.Unlock()
++		go func(s *dsSpeakerSub) {
++			defer close(s.done)
++			for ev := range ch {
++				s.mu.Lock()
++				if ev.Reset {
++					if s.resetCb != nil {
++						C.viiper_call_ds_reset(s.resetCb, handle)
++					}
++					s.mu.Unlock()
++					continue
++				}
++				if len(ev.PCM) > 0 && s.audioCb != nil {
++					pcm := ev.PCM
++					C.viiper_call_ds_audio(s.audioCb, handle,
++						(*C.uint8_t)(unsafe.Pointer(&pcm[0])),
++						C.size_t(len(pcm)),
++					)
++				}
++				s.mu.Unlock()
++			}
++		}(sub)
++		return
++	}
++	sub.mu.Lock()
++	if setAudio {
++		sub.audioCb = audioCb
++	}
++	if setReset {
++		sub.resetCb = resetCb
++	}
++	empty := sub.audioCb == nil && sub.resetCb == nil
++	sub.mu.Unlock()
++	if empty {
++		delete(dsSpeakerSubs, h)
++		dsSpeakerSubsMu.Unlock()
++		sub.unsub()
++		<-sub.done
++		return
++	}
++	dsSpeakerSubsMu.Unlock()
++}
++
++func clearDSSpeakerSub(h deviceHandle) {
++	dsSpeakerSubsMu.Lock()
++	sub, ok := dsSpeakerSubs[h]
++	if ok {
++		delete(dsSpeakerSubs, h)
++	}
++	dsSpeakerSubsMu.Unlock()
++	if ok {
++		sub.mu.Lock()
++		sub.audioCb = nil
++		sub.resetCb = nil
++		sub.mu.Unlock()
++		sub.unsub()
++		<-sub.done
++	}
+ }
+ 
+ // SetDualSenseAudioOutCallback sets a callback invoked with the exact bytes
+@@ -429,24 +504,7 @@ func SetDualSenseAudioOutCallback(handle C.DSDeviceHandle, cb C.DSAudioCallback)
+ 	if !ok {
+ 		return false
+ 	}
+-	clearDSAudioSub(deviceHandle(handle))
+-	if cb == nil {
+-		return true
+-	}
+-	ch, unsub := dsDevice.SubscribeSpeaker()
+-	trackDSAudioSub(deviceHandle(handle), unsub)
+-	go func() {
+-		for ev := range ch {
+-			if ev.Reset || len(ev.PCM) == 0 {
+-				continue
+-			}
+-			pcm := ev.PCM
+-			C.viiper_call_ds_audio(cb, handle,
+-				(*C.uint8_t)(unsafe.Pointer(&pcm[0])),
+-				C.size_t(len(pcm)),
+-			)
+-		}
+-	}()
++	updateDSSpeakerSub(handle, dsDevice, true, cb, false, nil)
+ 	return true
+ }
+ 
+@@ -466,44 +524,10 @@ func SetDualSenseSpeakerResetCallback(handle C.DSDeviceHandle, cb C.DSSpeakerRes
+ 	if !ok {
+ 		return false
+ 	}
+-	clearDSResetSub(deviceHandle(handle))
+-	if cb == nil {
+-		return true
+-	}
+-	ch, unsub := dsDevice.SubscribeSpeaker()
+-	trackDSResetSub(deviceHandle(handle), unsub)
+-	go func() {
+-		for ev := range ch {
+-			if !ev.Reset {
+-				continue
+-			}
+-			C.viiper_call_ds_reset(cb, handle)
+-		}
+-	}()
++	updateDSSpeakerSub(handle, dsDevice, false, nil, true, cb)
+ 	return true
+ }
+ 
+-// dsResetUnsubs tracks lib reset-callback subscriptions per device handle.
+-var (
+-	dsResetUnsubs   = map[deviceHandle]func(){}
+-	dsResetUnsubsMu sync.Mutex
+-)
+-
+-func clearDSResetSub(h deviceHandle) {
+-	dsResetUnsubsMu.Lock()
+-	defer dsResetUnsubsMu.Unlock()
+-	if unsub, ok := dsResetUnsubs[h]; ok {
+-		unsub()
+-		delete(dsResetUnsubs, h)
+-	}
+-}
+-
+-func trackDSResetSub(h deviceHandle, unsub func()) {
+-	dsResetUnsubsMu.Lock()
+-	defer dsResetUnsubsMu.Unlock()
+-	dsResetUnsubs[h] = unsub
+-}
+-
+ // SetDualSenseRealtimeHapticsCallback sets a callback invoked with the
+ // rear voice-coil pair (2ch S16LE @48kHz) for minimal-latency haptics
+ // forwarding; resampling to the 3kHz haptics rate is feeder-side. Same
+@@ -616,6 +640,34 @@ func SetDualSenseMicrophonePCM(handle C.DSDeviceHandle, data *C.uint8_t, length
  	return dsDevice.QueueMicrophonePCM(frame)
  }
  
@@ -1031,7 +1911,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..bade85ab20415b11951aaff87a74044e
  // SetDualSenseRawInputReport pipes one exact 64B USB input report 0x01
  // (real controller bytes). While set, interrupt IN and GET_REPORT serve it
  // verbatim; ClearDualSenseRawInputReport restores synthetic reports.
-@@ -657,6 +685,19 @@ func ClearDualSenseRawInputReport(handle C.DSDeviceHandle) bool {
+@@ -657,6 +709,19 @@ func ClearDualSenseRawInputReport(handle C.DSDeviceHandle) bool {
  	return true
  }
  
@@ -1051,3 +1931,13 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..bade85ab20415b11951aaff87a74044e
  // SetDualSenseFeatureReport stores a verbatim GET_REPORT response for one
  // feature ID (report ID at data[0], exact descriptor length), e.g. Edge
  // profile snapshots 0x70-0x7B pushed from a physical controller.
+@@ -720,8 +785,7 @@ func RemoveDualSenseDevice(handle C.DSDeviceHandle) bool {
+ 	shw.deviceHandles[busID] = slices.DeleteFunc(shw.deviceHandles[busID], func(h deviceHandle) bool {
+ 		return h == deviceHandle(handle)
+ 	})
+-	clearDSAudioSub(deviceHandle(handle))
+-	clearDSResetSub(deviceHandle(handle))
++	clearDSSpeakerSub(deviceHandle(handle))
+ 	clearDSHapticsSub(deviceHandle(handle))
+ 	dh.Delete()
+ 
