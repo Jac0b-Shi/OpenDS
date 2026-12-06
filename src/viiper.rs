@@ -16,7 +16,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const VID_SONY: u16 = 0x054C;
 pub const PID_DUALSENSE: u16 = 0x0CE6;
@@ -347,7 +347,7 @@ impl Viiper {
         }
         Some(Device {
             api: self.api,
-            handle: dev,
+            handle: RwLock::new(dev),
         })
     }
 }
@@ -365,93 +365,129 @@ impl Drop for Viiper {
 /// 一个虚拟设备句柄。
 pub struct Device {
     api: &'static Api,
-    handle: usize,
+    /// 读锁保护跨线程 FFI 调用期间句柄不被移除；写锁串行化 `remove()` 并在成功后清零。
+    handle: RwLock<usize>,
 }
 
 impl Device {
     /// 必须在挂接前选用与真实标准 DualSense 一致的 USB 描述符。
     pub fn use_physical_usb_profile(&self) -> bool {
-        self.api
-            .use_physical_usb_profile
-            .is_some_and(|f| unsafe { f(self.handle) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .use_physical_usb_profile
+                .is_some_and(|f| unsafe { f(handle) != 0 })
     }
     pub fn set_feature_report(&self, report: &[u8]) -> bool {
-        self.api
-            .set_feature_report
-            .is_some_and(|f| unsafe { f(self.handle, report.as_ptr(), report.len()) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_feature_report
+                .is_some_and(|f| unsafe { f(handle, report.as_ptr(), report.len()) != 0 })
     }
-    pub fn remove(&mut self) -> bool {
-        if self.handle == 0 {
+    pub fn remove(&self) -> bool {
+        let Ok(mut guard) = self.handle.write() else {
+            return false;
+        };
+        if *guard == 0 {
             return true;
         }
-        if unsafe { (self.api.remove_device)(self.handle) } == 0 {
+        if unsafe { (self.api.remove_device)(*guard) } == 0 {
             return false;
         }
-        self.handle = 0;
+        *guard = 0;
         true
     }
     pub fn handle(&self) -> usize {
-        self.handle
+        self.handle.read().map(|g| *g).unwrap_or(0)
     }
     /// 推送一份逐字节的 64 字节 USB 输入报告（Report ID 0x01）。
     pub fn send_raw_report(&self, report: &[u8; 64]) -> bool {
-        let ok = unsafe { (self.api.set_raw_report)(self.handle, report.as_ptr(), 64) };
-        ok != 0
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0 && unsafe { (self.api.set_raw_report)(handle, report.as_ptr(), 64) != 0 }
     }
 
     /// 注册输出回调（游戏写灯光/扳机/震动时触发）。
     ///
     /// 返回 false 表示当前 DLL 未导出该符号。
     pub fn set_output_callback(&self, cb: OutputCallback) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_output_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, Some(cb)) != 0 },
+            _ => false,
         }
     }
 
     /// 注销输出回调。
     pub fn clear_output_callback(&self) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_output_callback {
-            Some(f) => unsafe { (f)(self.handle, None) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, None) != 0 },
+            _ => false,
         }
     }
 
     /// 注册扬声器 PCM 回调（游戏 → 虚拟设备）。
     pub fn set_audio_callback(&self, cb: AudioCallback) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_audio_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
-        }
-    }
-
-    /// 注册实时触觉 PCM 回调。
-    pub fn set_haptics_callback(&self, cb: AudioCallback) -> bool {
-        match self.api.set_haptics_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, Some(cb)) != 0 },
+            _ => false,
         }
     }
 
     pub fn set_reset_callback(&self, cb: ResetCallback) -> bool {
-        self.api
-            .set_reset_callback
-            .is_some_and(|f| unsafe { f(self.handle, Some(cb)) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_reset_callback
+                .is_some_and(|f| unsafe { f(handle, Some(cb)) != 0 })
     }
 
     pub fn clear_callbacks(&self) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        if handle == 0 {
+            return true;
+        }
         let mut ok = true;
         if let Some(f) = self.api.set_output_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_audio_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_haptics_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_reset_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         ok
     }
@@ -460,50 +496,67 @@ impl Device {
         &self,
         enabled: bool,
         audio: AudioCallback,
-        haptics: AudioCallback,
         reset: ResetCallback,
     ) -> bool {
-        let Some(a) = self.api.set_audio_callback else {
+        let Ok(guard) = self.handle.read() else {
             return false;
         };
-        let Some(h) = self.api.set_haptics_callback else {
+        let handle = *guard;
+        if handle == 0 {
+            return false;
+        }
+        let Some(a) = self.api.set_audio_callback else {
             return false;
         };
         let Some(r) = self.api.set_reset_callback else {
             return false;
         };
         unsafe {
-            a(self.handle, enabled.then_some(audio)) != 0
-                && h(self.handle, enabled.then_some(haptics)) != 0
-                && r(self.handle, enabled.then_some(reset)) != 0
+            a(handle, enabled.then_some(audio)) != 0 && r(handle, enabled.then_some(reset)) != 0
         }
     }
 
     pub fn send_microphone(&self, frame: &[u8; 192]) -> bool {
-        self.api
-            .set_mic
-            .is_some_and(|f| unsafe { f(self.handle, frame.as_ptr(), frame.len()) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_mic
+                .is_some_and(|f| unsafe { f(handle, frame.as_ptr(), frame.len()) != 0 })
     }
     pub fn microphone_buffer(&self, ms: u32) -> bool {
-        self.api
-            .mic_buffer
-            .is_some_and(|f| unsafe { f(self.handle, ms) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .mic_buffer
+                .is_some_and(|f| unsafe { f(handle, ms) != 0 })
     }
     pub fn microphone_stats(&self) -> Option<[u64; 4]> {
+        let Ok(guard) = self.handle.read() else {
+            return None;
+        };
+        let handle = *guard;
+        if handle == 0 {
+            return None;
+        }
         let mut stats = [0; 4];
         self.api
             .mic_stats
-            .filter(|f| unsafe { f(self.handle, stats.as_mut_ptr(), stats.len()) != 0 })
+            .filter(|f| unsafe { f(handle, stats.as_mut_ptr(), stats.len()) != 0 })
             .map(|_| stats)
     }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.handle != 0 {
-            let _ = unsafe { (self.api.remove_device)(self.handle) };
-            self.handle = 0;
-        }
+        let _ = self.remove();
     }
 }
 

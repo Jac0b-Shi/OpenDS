@@ -173,7 +173,7 @@ extern "system" {
 /// 一个已打开的 HID 设备。
 pub struct HidDevice {
     handle: *mut c_void,
-    read_lock: Mutex<()>,
+    read_lock: Mutex<Option<(Vec<u8>, IoEvent)>>,
     write_lock: Mutex<Option<(Vec<u8>, IoEvent)>>,
     pub path: String,
     pub vendor_id: u16,
@@ -302,7 +302,7 @@ impl HidDevice {
 
         Some(Self {
             handle,
-            read_lock: Mutex::new(()),
+            read_lock: Mutex::new(None),
             write_lock: Mutex::new(None),
             path: path.to_string(),
             vendor_id: attrs.vendor_id,
@@ -314,16 +314,25 @@ impl HidDevice {
         })
     }
 
-    /// 等待有界的一帧；超时与设备断开分别返回 None 和 Err。
-    pub fn read_result(&self, timeout_ms: u32) -> io::Result<Option<Vec<u8>>> {
-        let _guard = self
+    /// 复用内部读缓冲与内核事件读取一帧到 `dst`。
+    /// 返回 `Ok(Some(immediate))`：`immediate == true` 表示该帧原本已积压在内核队列中并同步完成。
+    pub fn read_into(&self, timeout_ms: u32, dst: &mut Vec<u8>) -> io::Result<Option<bool>> {
+        let mut storage = self
             .read_lock
             .lock()
             .map_err(|_| io::Error::other(crate::tr!(hid_hid_closed)))?;
         let size = self.input_len.max(64) as usize;
-        let mut buf = vec![0u8; size];
+        if storage.is_none() {
+            *storage = Some((vec![0u8; size], self.event()?));
+        }
+        let (buf, event) = storage.as_mut().unwrap();
+        if buf.len() != size {
+            buf.resize(size, 0);
+        }
+        if unsafe { winapi::um::synchapi::ResetEvent(event.0.cast()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut read = 0u32;
-        let event = self.event()?;
         let mut op = Overlapped {
             internal: 0,
             internal_high: 0,
@@ -340,6 +349,7 @@ impl HidDevice {
                 &mut op as *mut Overlapped as *mut c_void,
             )
         };
+        let immediate = ok != 0;
         if !self.complete(ok, &mut op, &mut read, timeout_ms)? {
             return Ok(None);
         }
@@ -349,8 +359,18 @@ impl HidDevice {
                 crate::tr!(hid_hid_disconnected),
             ));
         }
-        buf.truncate(read as usize);
-        Ok(Some(buf))
+        dst.clear();
+        dst.extend_from_slice(&buf[..read as usize]);
+        Ok(Some(immediate))
+    }
+
+    /// 等待有界的一帧；超时与设备断开分别返回 None 和 Err。
+    pub fn read_result(&self, timeout_ms: u32) -> io::Result<Option<Vec<u8>>> {
+        let mut buf = Vec::with_capacity(self.input_len.max(64) as usize);
+        match self.read_into(timeout_ms, &mut buf)? {
+            Some(_) => Ok(Some(buf)),
+            None => Ok(None),
+        }
     }
 
     pub fn read(&self, timeout_ms: usize) -> Option<Vec<u8>> {
@@ -446,13 +466,24 @@ impl HidDevice {
         // 无论取消是否与正常完成竞争，都等到驱动不再使用 op/缓冲后才能返回。
         unsafe {
             CancelIoEx(self.handle, op);
-            GetOverlappedResult(self.handle, op, bytes, 1);
+            if GetOverlappedResult(self.handle, op, bytes, 1) != 0 {
+                // 取消与完成竞争且 I/O 实际已完成：返回真实完成而非误报超时。
+                return Ok(true);
+            }
+            let drain_code = GetLastError();
+            if drain_code == 995 {
+                // ERROR_OPERATION_ABORTED：确认是本次取消导致的中止。
+                return if code == 258 || code == 996 {
+                    Ok(false)
+                } else {
+                    Err(io::Error::from_raw_os_error(code as i32))
+                };
+            }
+            if code == 258 || code == 996 {
+                return Err(io::Error::from_raw_os_error(drain_code as i32));
+            }
         }
-        if code == 258 || code == 996 {
-            Ok(false)
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32))
-        }
+        Err(io::Error::from_raw_os_error(code as i32))
     }
 
     pub fn serial_number(&self) -> Option<String> {
@@ -588,7 +619,7 @@ mod tests {
         assert_ne!(client, INVALID_HANDLE_VALUE);
         let device = HidDevice {
             handle: client,
-            read_lock: Mutex::new(()),
+            read_lock: Mutex::new(None),
             write_lock: Mutex::new(None),
             path: String::new(),
             vendor_id: 0,
@@ -626,6 +657,91 @@ mod tests {
         assert_eq!(received.unwrap(), vec![1, 2, 3, 4]);
         assert_eq!(&sent[..2], &[0x31, 0x10]);
         assert!(sent[2..].iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn read_into_reuses_storage_and_reports_immediate_vs_pending() {
+        let name: Vec<u16> = format!("\\\\.\\pipe\\opends-read-reuse-{}", std::process::id())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let server =
+            unsafe { CreateNamedPipeW(name.as_ptr(), 3, 0, 1, 4096, 4096, 0, ptr::null_mut()) };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                0x4000_0000,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(client, INVALID_HANDLE_VALUE);
+        let device = HidDevice {
+            handle: client,
+            read_lock: Mutex::new(None),
+            write_lock: Mutex::new(None),
+            path: String::new(),
+            vendor_id: 0,
+            product_id: 0,
+            version_number: 0,
+            input_len: 64,
+            output_len: 64,
+            feature_len: 0,
+        };
+        let server_guard = IoEvent(server);
+        let mut n = 0u32;
+        let queued = [9u8, 8, 7, 6];
+        assert_ne!(
+            unsafe {
+                WriteFile(
+                    server_guard.0,
+                    queued.as_ptr() as _,
+                    4,
+                    &mut n,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut dst = Vec::with_capacity(64);
+        let immediate = device.read_into(200, &mut dst).unwrap().unwrap();
+        assert!(
+            immediate,
+            "already-queued pipe bytes should complete immediately"
+        );
+        assert_eq!(dst, queued);
+
+        let server_raw = server_guard.0 as usize;
+        std::mem::forget(server_guard);
+        let peer = std::thread::spawn(move || {
+            let server_guard = IoEvent(server_raw as *mut c_void);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let mut written = 0u32;
+            let delayed = [1u8, 2, 3, 4, 5];
+            assert_ne!(
+                unsafe {
+                    WriteFile(
+                        server_guard.0,
+                        delayed.as_ptr() as _,
+                        delayed.len() as u32,
+                        &mut written,
+                        ptr::null_mut(),
+                    )
+                },
+                0
+            );
+        });
+        let delayed_immediate = device.read_into(300, &mut dst).unwrap().unwrap();
+        peer.join().unwrap();
+        assert!(
+            !delayed_immediate,
+            "delayed bytes should complete via overlapped wait"
+        );
+        assert_eq!(dst, [1, 2, 3, 4, 5]);
     }
 }
 #[cfg(test)]

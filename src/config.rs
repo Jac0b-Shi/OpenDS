@@ -183,7 +183,7 @@ impl Config {
     pub const MAX_HEADPHONE_VOLUME: u8 = 127;
 
     #[cfg(feature = "paired-feedback-experiment")]
-    pub const DEFAULT_PAIRED_DEVICE_BUFFER: u8 = 96;
+    pub const DEFAULT_PAIRED_DEVICE_BUFFER: u8 = 40;
 
     /// 将配置值限制在支持的范围内。
     pub fn clamp(&mut self) {
@@ -191,7 +191,7 @@ impl Config {
             .speaker_volume_percent
             .min(Self::MAX_SPEAKER_VOLUME_PERCENT);
         #[cfg(feature = "paired-feedback-experiment")]
-        if !(16..=128).contains(&self.paired_device_buffer) || self.paired_device_buffer % 8 != 0 {
+        if !(16..=128).contains(&self.paired_device_buffer) {
             self.paired_device_buffer = Self::DEFAULT_PAIRED_DEVICE_BUFFER;
         }
         if self.port == 0 {
@@ -564,11 +564,11 @@ mod tests {
     #[cfg(feature = "paired-feedback-experiment")]
     #[test]
     fn paired_buffer_accepts_each_slider_step_and_preserves_legacy_depths() {
-        for depth in (16..=128).step_by(8) {
+        for depth in 16..=128 {
             let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
             assert_eq!(config.paired_device_buffer, depth);
         }
-        for depth in [0, 17, 136, 255] {
+        for depth in [0, 15, 129, 255] {
             let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
             assert_eq!(
                 config.paired_device_buffer,

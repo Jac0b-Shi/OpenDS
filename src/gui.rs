@@ -83,6 +83,8 @@ struct Controls {
     multimedia_priority: nwg::CheckBox,
     #[cfg(feature = "paired-feedback-experiment")]
     paired_device_buffer: nwg::TrackBar,
+    #[cfg(feature = "paired-feedback-experiment")]
+    paired_device_buffer_input: nwg::TextInput,
     headphone_override: nwg::CheckBox,
     haptic_gain: nwg::ComboBox<String>,
     mic_gain: nwg::TrackBar,
@@ -154,6 +156,8 @@ struct App {
     installation: RefCell<Option<crate::dependencies::Installation>>,
     monitor_view: RefCell<Option<crate::monitor_view::MonitorView>>,
     audio_test_view: RefCell<Option<crate::audio_test_view::Dialog>>,
+    #[cfg(feature = "paired-feedback-experiment")]
+    syncing_paired_buffer: Cell<bool>,
 }
 impl Deref for App {
     type Target = Controls;
@@ -270,6 +274,8 @@ impl App {
             installation: RefCell::new(None),
             monitor_view: RefCell::new(None),
             audio_test_view: RefCell::new(None),
+            #[cfg(feature = "paired-feedback-experiment")]
+            syncing_paired_buffer: Cell::new(false),
         };
         let resources = nwg::EmbedResource::load(None).map_err(|e| e.to_string())?;
         a.ui.icon = nwg::Icon::from_embed(&resources, Some(1), None).map_err(|e| e.to_string())?;
@@ -538,12 +544,18 @@ impl App {
                 .selected_index(Some(usize::from(cfg.haptics_gain - 10)))
                 .build(&mut ui.haptic_gain)?;
             #[cfg(feature = "paired-feedback-experiment")]
-            nwg::TrackBar::builder()
-                .parent(window)
-                .range(Some(2..16))
-                .pos(Some(usize::from(cfg.paired_device_buffer / 8)))
-                .background_color(None)
-                .build(&mut ui.paired_device_buffer)?;
+            {
+                input!(
+                    paired_device_buffer_input,
+                    &cfg.paired_device_buffer.to_string()
+                );
+                nwg::TrackBar::builder()
+                    .parent(window)
+                    .range(Some(16..128))
+                    .pos(Some(usize::from(cfg.paired_device_buffer)))
+                    .background_color(None)
+                    .build(&mut ui.paired_device_buffer)?;
+            }
             let mut mic_buffers = vec![
                 16u16,
                 24,
@@ -769,6 +781,8 @@ impl App {
             &self.multimedia_priority.handle,
             #[cfg(feature = "paired-feedback-experiment")]
             &self.paired_device_buffer.handle,
+            #[cfg(feature = "paired-feedback-experiment")]
+            &self.paired_device_buffer_input.handle,
             &self.headphone_override.handle,
             &self.haptic_gain.handle,
             &self.mic_gain.handle,
@@ -976,14 +990,15 @@ impl App {
         put(&self.haptic_gain.handle, l + li / 2, 398, li - li / 2, 240);
         #[cfg(feature = "paired-feedback-experiment")]
         {
-            caption(l, 427, li - 36, crate::tr!(gui_paired_device_buffer));
-            caption(
-                l + li - 32,
-                427,
-                32,
-                &(self.paired_device_buffer.pos() * 8).to_string(),
+            caption(l, 424, li - 54, crate::tr!(gui_paired_device_buffer));
+            put(
+                &self.paired_device_buffer_input.handle,
+                l + li - 48,
+                422,
+                48,
+                22,
             );
-            put(&self.paired_device_buffer.handle, l, 448, li, 19);
+            put(&self.paired_device_buffer.handle, l, 446, li, 18);
         }
         caption(
             l,
@@ -1032,6 +1047,10 @@ impl App {
         let x = 228;
         let cw = w - x - 32;
         let page = self.page.get();
+        #[cfg(feature = "paired-feedback-experiment")]
+        if page != 2 {
+            self.commit_paired_device_buffer_input();
+        }
         if let Some(v) = self.monitor_view.borrow_mut().as_mut() {
             v.place(
                 theme::px(x, dpi),
@@ -1477,6 +1496,14 @@ impl App {
                     self.paint(hwnd);
                     Some(0)
                 }
+                #[cfg(feature = "paired-feedback-experiment")]
+                WM_COMMAND
+                    if ((w >> 16) & 0xFFFF) as u16 == EN_KILLFOCUS
+                        && l as HWND == theme::hwnd(&self.paired_device_buffer_input.handle) =>
+                {
+                    self.commit_paired_device_buffer_input();
+                    None
+                }
                 WM_ERASEBKGND => Some(1),
                 WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                     let dc = w as HDC;
@@ -1711,6 +1738,72 @@ impl App {
         );
         Ok(())
     }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn set_paired_device_buffer_slider(&self, depth: u8) {
+        self.syncing_paired_buffer.set(true);
+        self.paired_device_buffer.set_pos(usize::from(depth));
+        self.syncing_paired_buffer.set(false);
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn set_paired_device_buffer_input(&self, depth: u8) {
+        self.syncing_paired_buffer.set(true);
+        self.paired_device_buffer_input.set_text(&depth.to_string());
+        self.syncing_paired_buffer.set(false);
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn commit_paired_device_buffer_input(&self) {
+        if self.syncing_paired_buffer.get() {
+            return;
+        }
+        let raw = self.paired_device_buffer_input.text();
+        let trimmed = raw.trim();
+        let active = self.config.borrow().paired_device_buffer;
+        if let Ok(parsed) = trimmed.parse::<u32>() {
+            let clamped = parsed.clamp(16, 128) as u8;
+            self.apply_paired_device_buffer(clamped, true, true, true);
+        } else if trimmed != active.to_string() {
+            self.set_paired_device_buffer_input(active);
+            self.set_paired_device_buffer_slider(active);
+        }
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn apply_paired_device_buffer(
+        &self,
+        depth: u8,
+        persist: bool,
+        update_slider: bool,
+        update_input: bool,
+    ) {
+        let depth = depth.clamp(16, 128);
+        let state = self.controller.borrow().state.clone();
+        state.paired_device_buffer.store(depth, Ordering::Relaxed);
+        if update_slider {
+            self.set_paired_device_buffer_slider(depth);
+        }
+        if update_input {
+            self.set_paired_device_buffer_input(depth);
+        }
+        if !persist {
+            return;
+        }
+        let previous = self.config.borrow().paired_device_buffer;
+        if depth != previous {
+            let saved = Config::load(&self.path).and_then(|mut config| {
+                config.paired_device_buffer = depth;
+                config.save(&self.path)
+            });
+            if let Err(error) = saved {
+                self.set_paired_device_buffer_slider(previous);
+                self.set_paired_device_buffer_input(previous);
+                state
+                    .paired_device_buffer
+                    .store(previous, Ordering::Relaxed);
+                self.error(error);
+            } else {
+                self.config.borrow_mut().paired_device_buffer = depth;
+            }
+        }
+    }
     fn read_config(&self) -> Result<Config, String> {
         let mut c = self.read_form()?;
         // The command editor saves independently from the general settings form.
@@ -1944,6 +2037,8 @@ impl App {
             .map_err(|e| e.to_string())
     }
     fn save_settings(&self) -> Result<Config, String> {
+        #[cfg(feature = "paired-feedback-experiment")]
+        self.commit_paired_device_buffer_input();
         let mut c = self.read_config()?;
         if let Some(v) = self.monitor_view.borrow().as_ref() {
             (c.monitor_sample_hz, c.monitor_fps, c.monitor_seconds) = v.preferences();
@@ -2514,30 +2609,23 @@ impl App {
         if matches!(event, E::OnHorizontalScroll | E::TrackBarUpdated)
             && handle == self.paired_device_buffer
         {
-            let depth = (self.paired_device_buffer.pos().clamp(2, 16) * 8) as u8;
-            let state = self.controller.borrow().state.clone();
-            state.paired_device_buffer.store(depth, Ordering::Relaxed);
-            unsafe {
-                InvalidateRect(theme::hwnd(&self.window.handle), std::ptr::null(), 0);
-                if event == E::OnHorizontalScroll && GetKeyState(VK_LBUTTON) < 0 {
-                    return;
-                }
+            if self.syncing_paired_buffer.get() {
+                return;
             }
-            let previous = self.config.borrow().paired_device_buffer;
-            if depth != previous {
-                let saved = Config::load(&self.path).and_then(|mut config| {
-                    config.paired_device_buffer = depth;
-                    config.save(&self.path)
-                });
-                if let Err(error) = saved {
-                    self.paired_device_buffer.set_pos(usize::from(previous / 8));
-                    state
-                        .paired_device_buffer
-                        .store(previous, Ordering::Relaxed);
-                    self.error(error);
-                } else {
-                    self.config.borrow_mut().paired_device_buffer = depth;
-                }
+            let depth = self.paired_device_buffer.pos().clamp(16, 128) as u8;
+            let dragging = unsafe { event == E::OnHorizontalScroll && GetKeyState(VK_LBUTTON) < 0 };
+            self.apply_paired_device_buffer(depth, !dragging, false, true);
+            return;
+        }
+        #[cfg(feature = "paired-feedback-experiment")]
+        if event == E::OnTextInput
+            && handle == self.paired_device_buffer_input
+            && !self.syncing_paired_buffer.get()
+        {
+            if let Ok(depth @ 16..=128) =
+                self.paired_device_buffer_input.text().trim().parse::<u8>()
+            {
+                self.apply_paired_device_buffer(depth, true, true, false);
             }
             return;
         }
@@ -2997,6 +3085,7 @@ fn run_inner(
                 error: "device disconnected (os error 1167)".into(),
                 connected_for: Some(std::time::Duration::from_millis(300)),
                 resource_busy: false,
+                hidhide_active: false,
             });
         app.update();
         if app.status.text() != crate::tr!(gui_connection_interrupted)

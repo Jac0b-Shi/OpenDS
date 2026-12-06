@@ -19,6 +19,7 @@ use std::{
 struct Queue {
     generation: u64,
     samples: VecDeque<i16>,
+    sustained_excess_reads: u16,
     #[cfg(feature = "hid-drop-experiment")]
     arrivals: VecDeque<(Instant, usize)>,
 }
@@ -44,6 +45,7 @@ impl Queue {
     }
     fn clear(&mut self) {
         self.samples.clear();
+        self.sustained_excess_reads = 0;
         #[cfg(feature = "hid-drop-experiment")]
         self.arrivals.clear();
     }
@@ -52,35 +54,44 @@ pub struct PcmBuffer {
     inner: Mutex<Queue>,
     channels: usize,
     limit: usize,
+    last_push_gen: AtomicU64,
     pub contention_drops: AtomicU64,
     pub overflow_drops: AtomicU64,
+    pub overflow_frames: AtomicU64,
+    pub trimmed_frames: AtomicU64,
+    pub max_queued_frames: AtomicU64,
 }
 impl PcmBuffer {
     fn new(blocks: usize, channels: usize) -> Self {
-        // A 480-frame callback must fit alongside an unfinished 512-frame block
-        // for a continuous stream to reach the paired path with a one-block setting.
-        #[cfg(feature = "paired-feedback-experiment")]
-        let blocks = blocks.max(2);
-        let limit = blocks.clamp(1, 128) * audio::FRAMES_PER_BLOCK * channels;
+        // Allow 12 blocks (6,144 frames, 128 ms) for USB bursts around the
+        // eight warmup ticks. Playback still starts with one available block.
+        let limit = blocks.clamp(12, 128) * audio::FRAMES_PER_BLOCK * channels;
         Self {
             inner: Mutex::new(Queue {
                 generation: 0,
                 samples: VecDeque::with_capacity(limit),
+                sustained_excess_reads: 0,
                 #[cfg(feature = "hid-drop-experiment")]
                 arrivals: VecDeque::new(),
             }),
             channels,
             limit,
+            last_push_gen: AtomicU64::new(u64::MAX),
             contention_drops: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),
+            overflow_frames: AtomicU64::new(0),
+            trimmed_frames: AtomicU64::new(0),
+            max_queued_frames: AtomicU64::new(0),
         }
+    }
+    fn has_data_for_generation(&self, generation: u64) -> bool {
+        self.last_push_gen.load(Ordering::Acquire) == generation
     }
     pub fn push_bytes(&self, bytes: &[u8], generation: u64) {
         if bytes.is_empty() || bytes.len() % (self.channels * 2) != 0 {
             return;
         }
-        let Ok(mut q) = self.inner.try_lock() else {
-            self.contention_drops.fetch_add(1, Ordering::Relaxed);
+        let Ok(mut q) = self.inner.lock() else {
             return;
         };
         if generation < q.generation {
@@ -90,6 +101,7 @@ impl PcmBuffer {
             q.clear();
             q.generation = generation;
         }
+        self.last_push_gen.store(generation, Ordering::Release);
         let count = bytes.len() / 2;
         let skip = count.saturating_sub(self.limit);
         let excess = (q.samples.len() + count - skip).saturating_sub(self.limit);
@@ -98,6 +110,8 @@ impl PcmBuffer {
         }
         if excess > 0 || skip > 0 {
             self.overflow_drops.fetch_add(1, Ordering::Relaxed);
+            self.overflow_frames
+                .fetch_add(((excess + skip) / self.channels) as u64, Ordering::Relaxed);
         }
         #[cfg(feature = "hid-drop-experiment")]
         q.arrivals.push_back((Instant::now(), count - skip));
@@ -131,6 +145,126 @@ impl PcmBuffer {
         let mut block = vec![0; audio::FRAMES_PER_BLOCK * self.channels];
         self.read_into(generation, &mut block).then_some(block)
     }
+    fn leading_silent_frames(samples: &VecDeque<i16>, channels: usize, max_frames: usize) -> usize {
+        let mut silent = 0usize;
+        while silent < max_frames {
+            let base = silent * channels;
+            let mut all_zero = true;
+            for ch in 0..channels {
+                if samples[base + ch] != 0 {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if !all_zero {
+                break;
+            }
+            silent += 1;
+        }
+        silent
+    }
+
+    fn frames_for_trim(&self, q: &mut Queue, generation: u64) -> usize {
+        if generation > q.generation {
+            q.clear();
+            q.generation = generation;
+        }
+        if q.generation != generation {
+            return 0;
+        }
+        let frames = q.samples.len() / self.channels;
+        if frames > 0 {
+            self.max_queued_frames
+                .fetch_max(frames as u64, Ordering::Relaxed);
+        }
+        frames
+    }
+
+    fn discard_trimmed(&self, q: &mut Queue, frames: usize) {
+        if frames > 0 {
+            q.discard(frames * self.channels);
+            self.trimmed_frames
+                .fetch_add(frames as u64, Ordering::Relaxed);
+        }
+    }
+
+    // When trimming both queues, frames and silence_limit are bounded by the peer.
+    fn trim_backlog(
+        &self,
+        q: &mut Queue,
+        frames: usize,
+        block: usize,
+        silence_limit: usize,
+    ) -> usize {
+        let mut trim = Self::leading_silent_frames(&q.samples, self.channels, silence_limit);
+        // Drop one extra block after 32 ticks with at least three blocks queued.
+        if frames - trim >= 3 * block {
+            q.sustained_excess_reads += 1;
+            if q.sustained_excess_reads == 32 {
+                trim += block;
+                q.sustained_excess_reads = 0;
+            }
+        } else {
+            q.sustained_excess_reads = 0;
+        }
+        self.discard_trimmed(q, trim);
+        trim
+    }
+
+    /// 跨扬声器与触觉双队列协同裁剪陈旧积压，确保两路帧位置始终对齐，
+    /// 避免触觉独自跳过前导静音而抢跑于扬声器音频之前。
+    ///
+    /// 前导静音裁剪仅在 `trim_leading_silence == true`（预热刚结束时一次性执行）生效，
+    /// 稳态连续流期间完整保留节拍间的静音时序，避免排空队列诱发欠载与节拍漂移。
+    fn trim_coordinated(
+        pcm: &PcmBuffer,
+        haptics: &PcmBuffer,
+        generation: u64,
+        block_frames: usize,
+        expect_pcm: bool,
+        expect_haptics: bool,
+        trim_leading_silence: bool,
+    ) {
+        let Ok(mut qp) = pcm.inner.lock() else { return };
+        let pcm_frames = pcm.frames_for_trim(&mut qp, generation);
+        let silence_limit = |frames: usize| {
+            if trim_leading_silence {
+                frames.saturating_sub(block_frames)
+            } else {
+                0
+            }
+        };
+        if !expect_haptics && !haptics.has_data_for_generation(generation) {
+            pcm.trim_backlog(&mut qp, pcm_frames, block_frames, silence_limit(pcm_frames));
+            return;
+        }
+
+        let Ok(mut qh) = haptics.inner.lock() else {
+            return;
+        };
+        let hap_frames = haptics.frames_for_trim(&mut qh, generation);
+        if pcm_frames >= block_frames && hap_frames >= block_frames {
+            qh.sustained_excess_reads = 0;
+            let common_frames = pcm_frames.min(hap_frames);
+            let common_limit = Self::leading_silent_frames(
+                &qh.samples,
+                haptics.channels,
+                silence_limit(common_frames),
+            );
+            let trim = pcm.trim_backlog(&mut qp, common_frames, block_frames, common_limit);
+            haptics.discard_trimmed(&mut qh, trim);
+        } else if hap_frames == 0 && !expect_haptics {
+            qh.sustained_excess_reads = 0;
+            pcm.trim_backlog(&mut qp, pcm_frames, block_frames, silence_limit(pcm_frames));
+        } else if pcm_frames == 0 && !expect_pcm {
+            qp.sustained_excess_reads = 0;
+            haptics.trim_backlog(&mut qh, hap_frames, block_frames, silence_limit(hap_frames));
+        } else {
+            qp.sustained_excess_reads = 0;
+            qh.sustained_excess_reads = 0;
+        }
+    }
+
     fn read_into(&self, generation: u64, block: &mut [i16]) -> bool {
         let Ok(mut q) = self.inner.lock() else {
             return false;
@@ -168,10 +302,12 @@ pub struct AudioStats {
     pub pcm_max_bytes: AtomicU64,
     pub pcm_nonzero: AtomicU64,
     pub last_output: AtomicU64,
+    pub merged_audio_meta: std::sync::atomic::AtomicU32,
     pub blocks: AtomicU64,
     pub output_frames: AtomicU64,
     pub write_fail: AtomicU64,
     pub encode_fail: AtomicU64,
+    pub underruns: AtomicU64,
     pub wake_max_us: AtomicU64,
     pub encode_max_us: AtomicU64,
     pub write_max_us: AtomicU64,
@@ -195,6 +331,7 @@ pub struct AudioStats {
     pub last_sweep_pairs: AtomicU64,
     pub mmcss_active: AtomicBool,
     pub resets: AtomicU64,
+    pub last_write_id: AtomicU8,
     pub ready: AtomicBool,
     pub failed: AtomicBool,
 }
@@ -336,6 +473,7 @@ impl AudioSession {
         if let Ok(mut s) = self.output.lock() {
             use crate::output::valid1::{ALLOW_LED_COLOR, RESET_LIGHTS};
 
+            let before = *s;
             if p[1] & 12 != 0 || p[38] & 3 != 0 {
                 self.stats.last_light_request.store(
                     u64::from_le_bytes([p[1], p[38], p[41], p[42], p[44], p[45], p[46], 0]),
@@ -352,13 +490,29 @@ impl AudioSession {
                 self.light_reset.store(true, Ordering::Release);
             }
             merge_output(&mut s, &p);
-            self.revision.fetch_add(1, Ordering::Release);
+            self.stats
+                .merged_audio_meta
+                .store(u32::from_le_bytes([s[0], s[5], s[7], 0]), Ordering::Relaxed);
+            if self.revision.load(Ordering::Relaxed) == 0 || !same_effective_state(&before, &s) {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
         }
     }
     pub fn reset(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.stats.resets.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+// HostTimestamp is metadata and does not change controller feedback.
+fn same_effective_state(a: &[u8; 47], b: &[u8; 47]) -> bool {
+    a[..32] == b[..32] && a[36..] == b[36..]
+}
+
+// Lightbar reports are sent separately before control-only output, so ignore
+// HostTimestamp and lightbar payload bytes when comparing non-light control state.
+fn same_control_state(a: &[u8; 47], b: &[u8; 47]) -> bool {
+    a[..32] == b[..32] && a[36..41] == b[36..41] && a[43] == b[43]
 }
 
 /// LED 等局部更新不能清除之前有效的扳机、音量与路由。
@@ -416,7 +570,7 @@ pub fn audio_state(game: &[u8; 47], cfg: &Config, headset: bool) -> ([u8; 47], u
     } else if game[0] & ALLOW_HEADPHONE_VOLUME == 0 {
         s[4] = cfg.headphone_fallback_volume;
     }
-    let speaker_volume = if game[0] & (1 << 5) == 0 {
+    let speaker_volume = if game[0] & (1 << 5) == 0 || (cfg.audio_route == 1 && game[5] == 0) {
         255
     } else {
         game[5]
@@ -537,7 +691,12 @@ struct IdleFeedback {
 impl IdleFeedback {
     fn should_send(&mut self, state: &[u8; 47], quiet: bool) -> bool {
         self.ticks_since_write = self.ticks_since_write.saturating_add(1);
-        if !quiet || self.last_state.as_ref() != Some(state) {
+        if !quiet
+            || self
+                .last_state
+                .as_ref()
+                .is_none_or(|s| !same_effective_state(s, state))
+        {
             self.quiet_ticks = 0;
             return true;
         }
@@ -560,6 +719,8 @@ struct PairedFrame {
     opus: [u8; OPUS_BYTES],
     haptics: [u8; HAPTICS_BYTES],
     front: [i16; audio::OPUS_FRAMES * 2],
+    has_speaker: bool,
+    has_haptics: bool,
 }
 
 const FEEDBACK_TEST_DURATION: Duration = Duration::from_secs(1);
@@ -639,6 +800,9 @@ impl<S: OutputSink> TimedSink<S> {
         result
     }
     fn record_write(&self, report: &[u8], elapsed: Duration) {
+        if let Some(&id) = report.first() {
+            self.stats.last_write_id.store(id, Ordering::Relaxed);
+        }
         self.stats
             .write_max_us
             .fetch_max(elapsed.as_micros() as u64, Ordering::Relaxed);
@@ -698,17 +862,25 @@ fn spawn_with_sink<S: OutputSink>(
             let mut tick = Instant::now();
             let (mut seq, mut counter) = (1u8, 0u8);
             let (mut primed, mut needs_prime) = (false, true);
+            let mut leave_audio = false;
             let mut warmup = 0u8;
             let (mut generation, mut revision) = (0, 0);
+            let mut sent_control_state: Option<[u8; 47]> = None;
+            let mut control_ticks_since_write: u8 = 0;
             let mut game = [0u8; 47];
             let mut failures = 0;
             let mut pcm_block = [0; audio::FRAMES_PER_BLOCK * 4];
             let mut haptic_block = [0; audio::FRAMES_PER_BLOCK * 2];
             let mut pending_pcm = false;
             let mut pending_haptics = false;
+            let mut warmup_just_ended = false;
+            let mut stream_active = false;
+            let mut gap_ticks = 0u8;
             let mut light_reset = false;
             let mut last_light = None;
             let mut rumble = audio::RumbleMixer::default();
+            let mut haptics_dsp = audio::HapticsDsp::new();
+            let mut haptics_idle_ticks = 0u8;
             let silence = vec![0i16; audio::FRAMES_PER_BLOCK * 4];
             let mut silent_packet = encoder
                 .as_mut()
@@ -762,9 +934,21 @@ fn spawn_with_sink<S: OutputSink>(
                         previous_media = false;
                     }
                     generation = next_gen;
+                    // 流重置对应 USB 音频接口切换或关闭：退出音频空转并回到按需 HID 状态发送，
+                    // 等待新世代 PCM 到达再重新 prime，避免无源信号时持续发静音 0x36 并伪造监视器转发线。
+                    leave_audio |= primed;
+                    primed = false;
                     needs_prime = true;
+                    resume_audio = false;
+                    warmup = 0;
                     pending_pcm = false;
                     pending_haptics = false;
+                    warmup_just_ended = false;
+                    stream_active = false;
+                    gap_ticks = 0;
+                    rumble = audio::RumbleMixer::default();
+                    haptics_dsp.reset();
+                    haptics_idle_ticks = 0;
                     if let Some(e) = encoder.as_mut() {
                         e.reset();
                         silent_packet = encode_block(e, &silence, audio::route::SPEAKER);
@@ -818,13 +1002,38 @@ fn spawn_with_sink<S: OutputSink>(
                     }
                 }
                 let consume = warmup == 0 || classic_test;
+                if consume && (pending_pcm || pending_haptics) {
+                    // 若预热留存的首块本身已包含非零音频/触觉，播放已开始，不能在下一拍裁掉后续节拍间的静音。
+                    let retained_nonzero = (pending_pcm && pcm_block.iter().any(|&v| v != 0))
+                        || (pending_haptics && haptic_block.iter().any(|&v| v != 0));
+                    if retained_nonzero {
+                        warmup_just_ended = false;
+                    }
+                }
+                if consume && !pending_pcm && !pending_haptics {
+                    let trim_leading = std::mem::take(&mut warmup_just_ended);
+                    let expect_pcm = (cfg.audio_enabled || cfg.haptics_enabled)
+                        && session.pcm.has_data_for_generation(generation);
+                    let expect_haptics =
+                        cfg.haptics_enabled && session.haptics.has_data_for_generation(generation);
+                    PcmBuffer::trim_coordinated(
+                        &session.pcm,
+                        &session.haptics,
+                        generation,
+                        audio::FRAMES_PER_BLOCK,
+                        expect_pcm,
+                        expect_haptics,
+                        trim_leading,
+                    );
+                }
                 let pcm = (consume
                     && (std::mem::take(&mut pending_pcm)
                         || session.pcm.read_into(generation, &mut pcm_block)))
                 .then_some(&pcm_block[..]);
                 let native = (consume
                     && (std::mem::take(&mut pending_haptics)
-                        || session.haptics.read_into(generation, &mut haptic_block)))
+                        || (session.haptics.has_data_for_generation(generation)
+                            && session.haptics.read_into(generation, &mut haptic_block))))
                 .then_some(&haptic_block[..]);
                 let has_data = pcm.is_some() || native.is_some();
                 let (mut state, route) =
@@ -843,6 +1052,7 @@ fn spawn_with_sink<S: OutputSink>(
                 #[cfg(feature = "paired-feedback-experiment")]
                 let mut paired_wire = false;
                 let mut ok = true;
+                let mut wrote_wire = false;
                 #[cfg(feature = "paired-feedback-experiment")]
                 if classic_test {
                     if let Some(frame) = waiting_pair.take() {
@@ -867,6 +1077,10 @@ fn spawn_with_sink<S: OutputSink>(
                         }
                     }
                     previous_media = false;
+                }
+                if classic_test {
+                    stream_active = false;
+                    gap_ticks = 0;
                 }
                 if !classic_test
                     && (cfg.audio_enabled
@@ -896,7 +1110,13 @@ fn spawn_with_sink<S: OutputSink>(
                             test_primed_audio |= native_test && !primed;
                             primed = true;
                             needs_prime = false;
+                            leave_audio = false;
                             resume_audio = false;
+                            warmup_just_ended = false;
+                            stream_active = false;
+                            gap_ticks = 0;
+                            haptics_dsp.reset();
+                            haptics_idle_ticks = 0;
                             #[cfg(test)]
                             {
                                 warmup = session.bench_warmup.load(Ordering::Relaxed);
@@ -919,6 +1139,8 @@ fn spawn_with_sink<S: OutputSink>(
                         let warm = warmup > 0;
 
                         let mut h = if native_test {
+                            haptics_dsp.reset();
+                            haptics_idle_ticks = 0;
                             if warm {
                                 [0; HAPTICS_BYTES]
                             } else {
@@ -929,14 +1151,36 @@ fn spawn_with_sink<S: OutputSink>(
                                 }
                             }
                         } else if cfg.haptics_enabled && !warm {
-                            if let Some(p) = native.as_ref() {
-                                audio::extract_stereo_haptics(p, 2, cfg.haptics_scale())
-                            } else if let Some(p) = pcm.as_ref() {
-                                audio::extract_stereo_haptics(p, 4, cfg.haptics_scale())
+                            let mut extract = |samples: &[i16], channels: usize| {
+                                haptics_idle_ticks = 0;
+                                haptics_dsp.process_stereo(samples, channels, cfg.haptics_scale())
+                            };
+                            // 优先直接从同一 4 声道块提取后两路触觉，与扬声器严格帧同步，
+                            // 杜绝双回调队列错位重放；仅在无 4 声道块时回退独立 2 声道触觉队列。
+                            if let Some(p) = pcm.as_ref() {
+                                extract(p, 4)
+                            } else if let Some(p) = native.as_ref() {
+                                extract(p, 2)
+                            } else if haptics_idle_ticks < 4 {
+                                // 短暂欠载时喂静音块推进滤波器自然衰减，避免把尾音延迟到恢复后重放。
+                                haptics_idle_ticks += 1;
+                                let out = haptics_dsp.process_stereo(
+                                    &silence[..audio::FRAMES_PER_BLOCK * 2],
+                                    2,
+                                    cfg.haptics_scale(),
+                                );
+                                if haptics_idle_ticks == 4 {
+                                    haptics_dsp.reset();
+                                }
+                                out
                             } else {
                                 [0; HAPTICS_BYTES]
                             }
                         } else {
+                            if warm {
+                                haptics_dsp.reset();
+                                haptics_idle_ticks = 0;
+                            }
                             [0; HAPTICS_BYTES]
                         };
                         if !warm && !native_test {
@@ -971,11 +1215,35 @@ fn spawn_with_sink<S: OutputSink>(
                         if cfg.audio_enabled && pcm.is_some() && !warm && packet.is_none() {
                             stats.encode_fail.fetch_add(1, Ordering::Relaxed);
                         }
+                        if !warm && !native_test {
+                            if has_data {
+                                if stream_active && (1..=4).contains(&gap_ticks) {
+                                    stats.underruns.fetch_add(1, Ordering::Relaxed);
+                                }
+                                stream_active = true;
+                                gap_ticks = 0;
+                            } else if stream_active {
+                                gap_ticks = gap_ticks.saturating_add(1);
+                                if gap_ticks > 4 {
+                                    // 连续静默超过 4 拍属于音频流正常停止，不再误计欠载。
+                                    stream_active = false;
+                                }
+                            }
+                        } else {
+                            stream_active = false;
+                            gap_ticks = 0;
+                        }
+                        let has_speaker_mon = packet.is_some();
+                        let has_haptics_mon = (!warm
+                            && (native_test || (cfg.haptics_enabled && has_data)))
+                            || h.iter().any(|&v| v != 0);
+                        #[cfg(feature = "paired-feedback-experiment")]
+                        let unchanged = same_effective_state(&state, &previous_state)
+                            && route == previous_route;
                         #[cfg(feature = "paired-feedback-experiment")]
                         let mut pair_first = {
                             let eligible =
                                 has_data && !warm && !native_test && !light_reset && failures == 0;
-                            let unchanged = state == previous_state && route == previous_route;
                             let mut first = waiting_pair.take();
                             if let Some(frame) = first.take_if(|_| !eligible || !unchanged) {
                                 let mut report = audio::build_combined_report(
@@ -995,8 +1263,12 @@ fn spawn_with_sink<S: OutputSink>(
                                     stats.output_frames.fetch_add(1, Ordering::Relaxed);
                                     stats.blocks.fetch_add(1, Ordering::Relaxed);
                                     if let Some(m) = session.monitor.get() {
-                                        m.speaker_forwarded(&frame.front);
-                                        m.haptics(&frame.haptics);
+                                        if frame.has_speaker {
+                                            m.speaker_forwarded(&frame.front);
+                                        }
+                                        if frame.has_haptics {
+                                            m.haptics(&frame.haptics);
+                                        }
                                     }
                                     if !has_data
                                         && unchanged
@@ -1018,6 +1290,8 @@ fn spawn_with_sink<S: OutputSink>(
                                         opus,
                                         haptics: h,
                                         front,
+                                        has_speaker: has_speaker_mon,
+                                        has_haptics: has_haptics_mon,
                                     });
                                     advance_output_tick(&mut tick, period);
                                     continue;
@@ -1031,8 +1305,7 @@ fn spawn_with_sink<S: OutputSink>(
                             && !warm
                             && !light_reset
                             && pcm.is_none_or(|samples| samples.iter().all(|&sample| sample == 0))
-                            && state == previous_state
-                            && route == previous_route
+                            && unchanged
                             && test_frame > 0
                             && test_frame + audio::HAPTICS_FRAMES < HAPTICS_TEST_FRAMES
                         {
@@ -1050,6 +1323,8 @@ fn spawn_with_sink<S: OutputSink>(
                                     opus,
                                     haptics: h,
                                     front,
+                                    has_speaker: has_speaker_mon,
+                                    has_haptics: true,
                                 });
                                 h = haptics_test_sweep(test_frame + audio::HAPTICS_FRAMES);
                             }
@@ -1153,8 +1428,12 @@ fn spawn_with_sink<S: OutputSink>(
                                         stats.paired_reports.fetch_add(1, Ordering::Relaxed);
                                         stats.blocks.fetch_add(1, Ordering::Relaxed);
                                         if let Some(m) = session.monitor.get() {
-                                            m.speaker_forwarded(&frame.front);
-                                            m.haptics(&frame.haptics);
+                                            if frame.has_speaker {
+                                                m.speaker_forwarded(&frame.front);
+                                            }
+                                            if frame.has_haptics {
+                                                m.haptics(&frame.haptics);
+                                            }
                                         }
                                     }
                                 }
@@ -1162,7 +1441,11 @@ fn spawn_with_sink<S: OutputSink>(
                                 if idle_feedback.sent(state, has_data) {
                                     stats.idle_data_resumes.fetch_add(1, Ordering::Relaxed);
                                 }
+                                let prev_warmup = warmup;
                                 warmup = warmup.saturating_sub(1);
+                                if prev_warmup > 0 && warmup == 0 {
+                                    warmup_just_ended = true;
+                                }
                                 if native_test && !warm {
                                     if test_frame < HAPTICS_TEST_FRAMES {
                                         test_frame += audio::HAPTICS_FRAMES;
@@ -1179,19 +1462,24 @@ fn spawn_with_sink<S: OutputSink>(
                                     }
                                 }
                                 if let Some(m) = session.monitor.get() {
-                                    m.speaker_forwarded(&front);
-                                    m.haptics(&h);
+                                    if has_speaker_mon {
+                                        m.speaker_forwarded(&front);
+                                    }
+                                    if has_haptics_mon {
+                                        m.haptics(&h);
+                                    }
                                 }
                                 stats.blocks.fetch_add(1, Ordering::Relaxed);
                                 stats.output_frames.fetch_add(1, Ordering::Relaxed);
+                                wrote_wire = true;
+                                if !native_test {
+                                    sent_control_state = Some(state);
+                                }
+                                control_ticks_since_write = 0;
                             }
                         }
                     }
-                } else if light_reset || classic_test || rev != 0 {
-                    #[cfg(feature = "idle-feedback-experiment")]
-                    {
-                        idle_feedback = IdleFeedback::default();
-                    }
+                } else {
                     let mut adapted = game;
                     if cfg.headphone_volume_override {
                         adapted[0] |= ALLOW_HEADPHONE_VOLUME;
@@ -1213,19 +1501,49 @@ fn spawn_with_sink<S: OutputSink>(
                     adapted[1] &= !crate::output::valid1::ALLOW_LED_COLOR;
                     adapted[38] &= !(crate::output::valid2::ALLOW_COLOR_FADE_ANIM
                         | crate::output::valid2::ALLOW_BRIGHTNESS_CHANGE);
-                    ok = write_hid_state(&physical, &adapted, seq);
-                    if ok {
-                        stats.output_frames.fetch_add(1, Ordering::Relaxed);
+                    let baseline = sent_control_state.as_ref().unwrap_or(&[0u8; 47]);
+                    let control_changed = revision != 0 && !same_control_state(&adapted, baseline);
+                    let rumble_active =
+                        (game[0] & 1 != 0 || game[38] & 4 != 0) && (game[2] != 0 || game[3] != 0);
+                    let rumble_keepalive = rumble_active && control_ticks_since_write >= 90;
+                    if leave_audio || classic_test || control_changed || rumble_keepalive {
+                        #[cfg(feature = "idle-feedback-experiment")]
+                        {
+                            idle_feedback = IdleFeedback::default();
+                        }
+                        ok = write_hid_state(&physical, &adapted, seq);
+                        if ok {
+                            stats.output_frames.fetch_add(1, Ordering::Relaxed);
+                            wrote_wire = true;
+                            control_ticks_since_write = 0;
+                            if !classic_test {
+                                sent_control_state = Some(adapted);
+                            }
+                        }
+                    } else {
+                        control_ticks_since_write = control_ticks_since_write.saturating_add(1);
                     }
                 }
                 if ok {
+                    if wrote_wire {
+                        leave_audio = false;
+                        failures = 0;
+                        seq = seq.wrapping_add(1);
+                        counter = counter.wrapping_add(1);
+                        #[cfg(feature = "paired-feedback-experiment")]
+                        if paired_wire {
+                            counter = counter.wrapping_add(1);
+                        }
+                    }
                     if test_finished || (native_test && silent_packet.is_none()) {
                         if test_primed_audio {
+                            leave_audio = true;
                             primed = false;
                             needs_prime = true;
                         }
                         test_start = None;
                         test_frame = 0;
+                        sent_control_state = None;
                         #[cfg(feature = "feedback-timing-trace")]
                         if native_test {
                             let next = sweep_trace.number + 1;
@@ -1250,18 +1568,13 @@ fn spawn_with_sink<S: OutputSink>(
                         rumble = audio::RumbleMixer::default();
                         session.feedback_test.store(0, Ordering::Release);
                     }
-                    failures = 0;
-                    seq = seq.wrapping_add(1);
-                    counter = counter.wrapping_add(1);
-                    #[cfg(feature = "paired-feedback-experiment")]
-                    if paired_wire {
-                        counter = counter.wrapping_add(1);
-                    }
                 } else {
                     #[cfg(feature = "paired-feedback-experiment")]
                     {
                         previous_media = false;
                     }
+                    stream_active = false;
+                    gap_ticks = 0;
                     failures += 1;
                     stats.write_fail.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1318,6 +1631,26 @@ mod tests {
         fn write(&self, report: &[u8]) -> bool {
             self.0.lock().unwrap().push(report.to_vec());
             true
+        }
+    }
+
+    #[cfg(feature = "paired-feedback-experiment")]
+    struct TimestampSink {
+        session: Arc<AudioSession>,
+        reports: Arc<PulseSink>,
+    }
+
+    #[cfg(feature = "paired-feedback-experiment")]
+    impl OutputSink for TimestampSink {
+        fn write(&self, report: &[u8]) -> bool {
+            if report[0] == 0x36 && report[78..142].iter().any(|&v| v != 0) {
+                // The first USB update makes the worker load a new timestamp
+                // between the single onset report and the first eligible pair.
+                let mut p = [0; 47];
+                p[32..36].copy_from_slice(&1234u32.to_le_bytes());
+                self.session.update_output(p);
+            }
+            self.reports.write(report)
         }
     }
 
@@ -1463,6 +1796,105 @@ mod tests {
         );
         assert!(stayed_dark, "unrelated output changed the cached color");
         assert!(relit, "the next game color did not relight the lightbar");
+    }
+
+    #[test]
+    fn control_only_mode_sends_on_change_retries_failure_and_avoids_idle_flood() {
+        struct FlakyControlSink {
+            fail_next: AtomicBool,
+            reports: Mutex<Vec<Vec<u8>>>,
+        }
+        impl OutputSink for FlakyControlSink {
+            fn write(&self, report: &[u8]) -> bool {
+                if self.fail_next.swap(false, Ordering::AcqRel) {
+                    return false;
+                }
+                self.reports.lock().unwrap().push(report.to_vec());
+                true
+            }
+        }
+        let session = AudioSession::new(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let sink = Arc::new(FlakyControlSink {
+            fail_next: AtomicBool::new(false),
+            reports: Mutex::new(Vec::new()),
+        });
+        let cfg = Config {
+            audio_enabled: false,
+            haptics_enabled: false,
+            microphone_enabled: false,
+            ..Config::default()
+        };
+        let worker = spawn_with_sink(session.clone(), sink.clone(), running.clone(), cfg).unwrap();
+
+        // Fail the first attempt for lightbar setup; the next tick must retry setup and send RGB without a redundant empty control report.
+        sink.fail_next.store(true, Ordering::Release);
+        let mut led = [0u8; 47];
+        led[1] = 0x04;
+        led[44] = 200;
+        session.update_output(led);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 2));
+
+        for timestamp in 0..30u32 {
+            led[32..36].copy_from_slice(&timestamp.to_le_bytes());
+            session.update_output(led);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let count_after_idle = sink.reports.lock().unwrap().len();
+        assert_eq!(
+            count_after_idle, 2,
+            "unchanged control state should not resend 0x31 at 94 Hz"
+        );
+
+        // Next RGB change must retry after a failed write and emit only the RGB report.
+        sink.fail_next.store(true, Ordering::Release);
+        led[44] = 10;
+        led[46] = 250;
+        session.update_output(led);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 3));
+
+        // Non-light control change must retry after failure and send exactly once.
+        sink.fail_next.store(true, Ordering::Release);
+        let mut rumble = [0; 47];
+        rumble[0] = 1;
+        rumble[2..4].copy_from_slice(&[20, 40]);
+        session.update_output(rumble);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 4));
+        session.update_output([0; 47]);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 5));
+
+        // Light reset without RGB emits setup + dark RGB; repeating it while already dark still runs via light_reset.
+        let mut reset = [0; 47];
+        reset[1] = 8;
+        session.update_output(reset);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 7));
+        let revision = session.revision.load(Ordering::Relaxed);
+        session.update_output(reset);
+        assert!(wait_for_output(|| sink.reports.lock().unwrap().len() >= 9));
+        assert_eq!(session.revision.load(Ordering::Relaxed), revision);
+
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        let reports = sink.reports.lock().unwrap();
+        assert_eq!((reports[0][41] & 2, reports[0][44]), (2, 2));
+        assert_eq!((reports[1][4] & 4, reports[1][47]), (4, 200));
+        assert_eq!(
+            (reports[2][4] & 4, reports[2][47], reports[2][49]),
+            (4, 10, 250)
+        );
+        assert_eq!(&reports[3][5..7], &[20, 40]);
+        assert_eq!(&reports[4][5..7], &[0, 0]);
+        assert_eq!((reports[5][41] & 2, reports[5][44]), (2, 2));
+        assert_eq!(
+            (reports[6][4] & 4, &reports[6][47..50]),
+            (4, &[0, 0, 0][..])
+        );
+        assert_eq!((reports[7][41] & 2, reports[7][44]), (2, 2));
+        assert_eq!(
+            (reports[8][4] & 4, &reports[8][47..50]),
+            (4, &[0, 0, 0][..])
+        );
+        assert!(reports[..9].iter().all(|r| r[0] == 0x31));
     }
 
     #[test]
@@ -1616,13 +2048,16 @@ mod tests {
             session.request_feedback_test(competing);
             let accepted = session.feedback_test.load(Ordering::Acquire) == test as u8;
             let finished = wait_for_output(|| session.feedback_test_options().0);
-            let resumed = !prime_audio
-                || wait_for_output(|| {
-                    let reports = sink.0.lock().unwrap();
-                    reports
-                        .last()
-                        .is_some_and(|r| r[0] == audio::REPORT_ID_COMBINED)
-                });
+            // With revision zero the native test still owes one HID exit before teardown.
+            let expected_id = if prime_audio {
+                audio::REPORT_ID_COMBINED
+            } else {
+                0x31
+            };
+            let resumed = wait_for_output(|| {
+                let reports = sink.0.lock().unwrap();
+                reports.last().is_some_and(|r| r[0] == expected_id)
+            });
             running.store(false, Ordering::Release);
             worker.join().unwrap();
             assert!(ready && accepted && finished && resumed);
@@ -1704,7 +2139,12 @@ mod tests {
             microphone_enabled: true,
             ..Config::default()
         };
-        let worker = spawn_with_sink(session.clone(), sink.clone(), running.clone(), cfg).unwrap();
+        let timestamp_sink = Arc::new(TimestampSink {
+            session: session.clone(),
+            reports: sink.clone(),
+        });
+        let worker =
+            spawn_with_sink(session.clone(), timestamp_sink, running.clone(), cfg).unwrap();
         let ready = wait_for_output(|| session.feedback_test_options().0);
         session.request_feedback_test(FeedbackTest::NativeHaptics);
         let completed =
@@ -1721,7 +2161,9 @@ mod tests {
         let reports = sink.0.lock().unwrap();
         let pairs: Vec<_> = reports.iter().filter(|report| report[0] == 0x39).collect();
         assert_eq!(pairs.len(), 92);
-        assert!(pairs[..46].iter().all(|report| report[8] == 96));
+        assert!(pairs[..46]
+            .iter()
+            .all(|report| report[8] == Config::DEFAULT_PAIRED_DEVICE_BUFFER));
         assert!(pairs[46..].iter().all(|report| report[8] == 48));
         assert!(pairs
             .iter()
@@ -1736,15 +2178,24 @@ mod tests {
         }
         let session = AudioSession::new(4);
         let block = audio::FRAMES_PER_BLOCK * 2;
-        let samples: Vec<i16> = [1024, 2048, 3072, 4096]
-            .into_iter()
-            .flat_map(|value| std::iter::repeat_n(value, block))
-            .collect();
+        let mut samples = Vec::with_capacity(block * 4);
+        for (blk, amp) in [1024.0f64, 2048.0, 3072.0, 4096.0].into_iter().enumerate() {
+            for f in 0..audio::FRAMES_PER_BLOCK {
+                let t = (blk * audio::FRAMES_PER_BLOCK + f) as f64 / audio::SAMPLE_RATE as f64;
+                let s = (amp * (std::f64::consts::TAU * 120.0 * t).sin()).round() as i16;
+                samples.push(s);
+                samples.push(s);
+            }
+        }
         session.haptics.push_bytes(&bytes(&samples), 0);
         let running = Arc::new(AtomicBool::new(true));
         let sink = Arc::new(PulseSink::default());
+        let timestamp_sink = Arc::new(TimestampSink {
+            session: session.clone(),
+            reports: sink.clone(),
+        });
         let worker =
-            spawn_with_sink(session, sink.clone(), running.clone(), Config::default()).unwrap();
+            spawn_with_sink(session, timestamp_sink, running.clone(), Config::default()).unwrap();
         let sent = wait_for_output(|| {
             sink.0
                 .lock()
@@ -1775,13 +2226,213 @@ mod tests {
             [0x36, 0x39, 0x36]
         );
         let pair = media[1];
-        assert!(media[0][78] < pair[12] && pair[12] < pair[76] && pair[76] < media[2][78]);
+        let peak = |slice: &[u8]| {
+            slice
+                .iter()
+                .map(|&b| (b as i8).saturating_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        let p0 = peak(&media[0][78..142]);
+        let p1 = peak(&pair[12..76]);
+        let p2 = peak(&pair[76..140]);
+        let p3 = peak(&media[2][78..142]);
+        assert!(
+            p0 < p1 && p1 < p2 && p2 < p3,
+            "expected strictly rising block peaks across 0x36->0x39->0x36, got [{p0}, {p1}, {p2}, {p3}]"
+        );
         assert_eq!(pair[8], Config::DEFAULT_PAIRED_DEVICE_BUFFER);
         assert_eq!(pair[9], media[0][10].wrapping_add(3));
         assert_eq!(pair[9], media[2][10]);
         assert_eq!(
             &pair[543..],
             &crate::report::bt_output_crc32(&pair[..543]).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn pcm_buffer_trims_leading_silent_backlog_losslessly() {
+        let pcm = PcmBuffer::new(4, 4);
+        let hap = PcmBuffer::new(4, 2);
+        // 模拟预热期积压 3 块全零静音，紧接着到达 1 块非零受击触觉脉冲。
+        let silence = vec![0i16; audio::FRAMES_PER_BLOCK * 2 * 3];
+        let hit = vec![4096i16; audio::FRAMES_PER_BLOCK * 2];
+        hap.push_bytes(&bytes(&silence), 0);
+        hap.push_bytes(&bytes(&hit), 0);
+        PcmBuffer::trim_coordinated(&pcm, &hap, 0, audio::FRAMES_PER_BLOCK, false, true, true);
+        let mut out = vec![0i16; audio::FRAMES_PER_BLOCK * 2];
+        assert!(hap.read_into(0, &mut out));
+        assert!(
+            out.iter().all(|&v| v == 4096),
+            "leading silent warmup backlog should be trimmed so the hit plays immediately"
+        );
+        assert_eq!(
+            hap.trimmed_frames.load(Ordering::Relaxed),
+            (audio::FRAMES_PER_BLOCK * 3) as u64
+        );
+    }
+
+    #[test]
+    fn steady_state_trim_preserves_inter_beat_silence() {
+        let pcm = PcmBuffer::new(4, 4);
+        let hap = PcmBuffer::new(4, 2);
+        let silence_pcm = vec![0i16; audio::FRAMES_PER_BLOCK * 4 * 2];
+        let silence_hap = vec![0i16; audio::FRAMES_PER_BLOCK * 2 * 2];
+        pcm.push_bytes(&bytes(&silence_pcm), 0);
+        hap.push_bytes(&bytes(&silence_hap), 0);
+        PcmBuffer::trim_coordinated(&pcm, &hap, 0, audio::FRAMES_PER_BLOCK, true, true, false);
+        assert_eq!(pcm.trimmed_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(hap.trimmed_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn coordinated_trim_preserves_speaker_and_haptics_alignment() {
+        let pcm = PcmBuffer::new(4, 4);
+        let hap = PcmBuffer::new(4, 2);
+        // 扬声器 4 块全是非零音频，触觉前 3 块静音第 4 块冲击：不能让触觉独自跳过 3 块抢跑。
+        let audio_blocks = vec![1000i16; audio::FRAMES_PER_BLOCK * 4 * 4];
+        let hap_silence = vec![0i16; audio::FRAMES_PER_BLOCK * 2 * 3];
+        let hap_hit = vec![4096i16; audio::FRAMES_PER_BLOCK * 2];
+        pcm.push_bytes(&bytes(&audio_blocks), 0);
+        hap.push_bytes(&bytes(&hap_silence), 0);
+        hap.push_bytes(&bytes(&hap_hit), 0);
+
+        PcmBuffer::trim_coordinated(&pcm, &hap, 0, audio::FRAMES_PER_BLOCK, true, true, true);
+        assert_eq!(pcm.trimmed_frames.load(Ordering::Relaxed), 0);
+        assert_eq!(hap.trimmed_frames.load(Ordering::Relaxed), 0);
+        let mut out_h = vec![0i16; audio::FRAMES_PER_BLOCK * 2];
+        assert!(hap.read_into(0, &mut out_h));
+        assert!(
+            out_h.iter().all(|&v| v == 0),
+            "haptics must stay aligned with active speaker audio instead of jumping 32 ms early"
+        );
+    }
+
+    #[test]
+    fn pcm_buffer_drains_sustained_nonzero_backlog_without_clipping_short_bursts() {
+        let pcm = PcmBuffer::new(4, 4);
+        let hap = PcmBuffer::new(4, 2);
+        // 持续 48 kHz 同频供给且初始已积压 3 块非零数据：持续 32 拍后应自动削减 1 块陈旧积压。
+        let mut seq = 1i16;
+        let push_block = |tag: i16| {
+            let block = vec![tag; audio::FRAMES_PER_BLOCK * 2];
+            hap.push_bytes(&bytes(&block), 0);
+        };
+        for _ in 0..3 {
+            push_block(seq);
+            seq += 1;
+        }
+        let mut out = vec![0i16; audio::FRAMES_PER_BLOCK * 2];
+        for _ in 0..32 {
+            PcmBuffer::trim_coordinated(&pcm, &hap, 0, audio::FRAMES_PER_BLOCK, false, true, false);
+            assert!(hap.read_into(0, &mut out));
+            push_block(seq);
+            seq += 1;
+        }
+        assert!(
+            hap.trimmed_frames.load(Ordering::Relaxed) >= audio::FRAMES_PER_BLOCK as u64,
+            "sustained >=3-block backlog should trim stale frames"
+        );
+    }
+
+    #[test]
+    fn warmup_holds_eleven_usb_batches_without_overflow() {
+        let q = PcmBuffer::new(2, 4);
+        let batch = bytes(&[1; 480 * 4]);
+        for _ in 0..11 {
+            q.push_bytes(&batch, 1);
+        }
+        assert_eq!(q.inner.lock().unwrap().samples.len(), 5280 * 4);
+        assert_eq!(q.overflow_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(q.overflow_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn steady_480_vs_512_stream_never_overflows_even_with_low_buffer_setting() {
+        // 模拟配置 buffer=2 下 10 ms (480 帧) 生产者与 10.667 ms (512 帧) 消费者长期运行并带 2 ms 唤醒抖动。
+        let q = PcmBuffer::new(2, 4);
+        let batch = vec![123i16; 480 * 4];
+        let raw = bytes(&batch);
+        let mut out = vec![0i16; audio::FRAMES_PER_BLOCK * 4];
+        let mut next_prod_us = 0u64;
+        let mut next_cons_us = 10_667u64;
+        for step in 0..300u64 {
+            let jitter_us = if step % 7 == 0 { 2_500 } else { 0 };
+            let cons_at = next_cons_us + jitter_us;
+            while next_prod_us <= cons_at {
+                q.push_bytes(&raw, 0);
+                next_prod_us += 10_000;
+            }
+            let _ = q.read_into(0, &mut out);
+            next_cons_us += 10_667;
+        }
+        assert_eq!(q.overflow_drops.load(Ordering::Relaxed), 0);
+        assert_eq!(q.overflow_frames.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "paired-feedback-experiment")]
+    #[test]
+    fn steady_stream_keeps_0x39_pairing_across_haptic_onsets() {
+        if !crate::opus::is_available() {
+            return;
+        }
+        // 稳态 4 声道流从静音触觉进入触觉起振时保持 0x39 配对不切回 0x36，避免重复 counter 与缓冲模式跳变。
+        let session = AudioSession::new(8);
+        session.bench_warmup.store(0, Ordering::Relaxed);
+        let make_4ch = |spk: i16, hap: i16| -> Vec<i16> {
+            (0..audio::FRAMES_PER_BLOCK)
+                .flat_map(|_| [spk, spk, hap, hap])
+                .collect()
+        };
+        let silent_hap = make_4ch(500, 0);
+        let hit1 = make_4ch(500, 4096);
+        let hit2 = make_4ch(500, 8192);
+        for _ in 0..4 {
+            session.pcm.push_bytes(&bytes(&silent_hap), 0);
+        }
+        session.pcm.push_bytes(&bytes(&hit1), 0);
+        session.pcm.push_bytes(&bytes(&hit2), 0);
+
+        let running = Arc::new(AtomicBool::new(true));
+        let sink = Arc::new(PulseSink::default());
+        let worker = spawn_with_sink(
+            session.clone(),
+            sink.clone(),
+            running.clone(),
+            Config::default(),
+        )
+        .unwrap();
+
+        let done = wait_for_output(|| {
+            let reports = sink.0.lock().unwrap();
+            let saw_silent_pair = reports.iter().any(|r| r[0] == 0x39);
+            let saw_hit = reports.iter().any(|r| match r[0] {
+                0x36 => r[78..142].iter().any(|&x| x != 0),
+                0x39 => r[12..140].iter().any(|&x| x != 0),
+                _ => false,
+            });
+            saw_silent_pair && saw_hit
+        });
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        assert!(done);
+
+        let reports = sink.0.lock().unwrap();
+        let first_pair_idx = reports
+            .iter()
+            .position(|r| r[0] == 0x39)
+            .expect("expected a silent 0x39 pair before the onset");
+        let first_hit = reports[first_pair_idx + 1..]
+            .iter()
+            .find(|r| match r[0] {
+                0x36 => r[78..142].iter().any(|&x| x != 0),
+                0x39 => r[12..140].iter().any(|&x| x != 0),
+                _ => false,
+            })
+            .expect("expected a nonzero haptic report after the silent pair");
+        assert_eq!(
+            first_hit[0], 0x39,
+            "steady stream should remain in 0x39 paired mode across haptic onsets"
         );
     }
 
@@ -1794,7 +2445,8 @@ mod tests {
             assert!(idle.should_send(&state, true));
             assert!(!idle.sent(state, false));
         }
-        for _ in 0..3 {
+        for timestamp in 1..=3u32 {
+            state[32..36].copy_from_slice(&timestamp.to_le_bytes());
             assert!(!idle.should_send(&state, true));
         }
         assert!(idle.should_send(&state, true));
@@ -1944,8 +2596,14 @@ mod tests {
     #[test]
     fn oversized_pcm_keeps_whole_latest_frames_with_bounded_memory() {
         let q = PcmBuffer::new(1, 4);
-        q.push_bytes(&bytes(&vec![1; 4096]), 0);
+        let extra_frames = audio::FRAMES_PER_BLOCK;
+        q.push_bytes(&bytes(&vec![1; q.limit + extra_frames * 4]), 0);
         assert_eq!(q.inner.lock().unwrap().samples.len(), q.limit);
+        assert_eq!(q.overflow_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            q.overflow_frames.load(Ordering::Relaxed),
+            extra_frames as u64
+        );
         for _ in 0..q.limit / (audio::FRAMES_PER_BLOCK * 4) {
             assert!(q.take(0).is_some());
         }
@@ -2059,6 +2717,35 @@ mod tests {
         assert_eq!(audio_state(&[0; 47], &c, true).1, audio::route::SPEAKER);
     }
     #[test]
+    fn forced_speaker_route_unmutes_zero_game_volume_while_auto_preserves_mute() {
+        let mut game = [0; 47];
+        game[0] = 0xF7; // ALLOW_SPEAKER_VOLUME + ALLOW_AUDIO_CONTROL, with speaker_volume=0 & route=0
+        let mut cfg = Config {
+            speaker_volume_percent: 100,
+            audio_route: 0,
+            ..Config::default()
+        };
+        let (auto_state, auto_route) = audio_state(&game, &cfg, false);
+        assert_eq!(auto_state[5], 0);
+        assert_eq!(auto_route, audio::route::HEADSET);
+
+        cfg.audio_route = 1;
+        let (forced_state, forced_route) = audio_state(&game, &cfg, false);
+        assert_eq!(forced_state[5], 255);
+        assert_eq!(forced_route, audio::route::SPEAKER);
+
+        // User speaker_volume_percent still scales or mutes the forced speaker fallback.
+        cfg.speaker_volume_percent = 50;
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 128);
+        cfg.speaker_volume_percent = 0;
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
+
+        // Nonzero game speaker volume is still respected even when speaker route is forced.
+        cfg.speaker_volume_percent = 100;
+        game[5] = 120;
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 120);
+    }
+    #[test]
     fn manual_headphone_volume_overrides_only_the_game_headphone_field() {
         let mut cfg = Config {
             headphone_override_volume: 127,
@@ -2154,10 +2841,31 @@ mod tests {
             .chunks_exact(2)
             .map(|v| [v[0] as i8, v[1] as i8])
             .collect();
-        assert!(first[..30].iter().all(|&v| v == [16, -32]));
-        assert!(first[30..].iter().all(|&v| v == [-16, 32]));
-        assert!(second[..28].iter().all(|&v| v == [-16, 32]));
-        assert!(second[28..].iter().all(|&v| v == [48, -64]));
+        // 经过 20 Hz 高通与 900 Hz 抗混叠低通后，三段 10 ms 批次的边界、极性与 1:2 立体声比例仍完整保留。
+        assert!(
+            first[1..26]
+                .iter()
+                .all(|&v| v[0] > 0 && v[1] < 0 && (v[1] as i16 + 2 * v[0] as i16).abs() <= 2),
+            "unexpected first batch segment: {first:?}"
+        );
+        assert!(
+            first[..30].iter().map(|v| v[0]).max().unwrap_or(0) >= 14,
+            "first batch peak too small: {first:?}"
+        );
+        assert!(
+            first[31][0] < -10 && first[31][1] > 20,
+            "polarity should flip at frame 30 boundary: {first:?}"
+        );
+        assert!(
+            second[..22]
+                .iter()
+                .all(|&v| v[0] < 0 && v[1] > 0 && (v[1] as i16 + 2 * v[0] as i16).abs() <= 2),
+            "unexpected second batch segment: {second:?}"
+        );
+        assert!(
+            second[30..32].iter().all(|&v| v[0] > 20 && v[1] < -25),
+            "third batch should flip strongly back at frame 28 boundary: {second:?}"
+        );
     }
     #[test]
     fn short_effect_survives_preroll_and_paused_audio_keeps_trigger_updates() {
@@ -2186,10 +2894,22 @@ mod tests {
         assert!(r.iter().any(|report| report[0] == 0x31
             && report[4] & 4 != 0
             && report[47..50] == [0, 0, 255]));
-        assert!(combined[8][78..142]
+        let effect: Vec<_> = combined[8][78..142]
             .chunks_exact(2)
-            .all(|v| v[0] as i8 == 16 && v[1] as i8 == -32));
-        assert!(combined[9][78..142].iter().all(|&v| v == 0));
+            .map(|v| [v[0] as i8, v[1] as i8])
+            .collect();
+        assert!(
+            effect[1..26]
+                .iter()
+                .all(|&v| v[0] > 0 && v[1] < 0 && (v[1] as i16 + 2 * v[0] as i16).abs() <= 2),
+            "unexpected short effect block: {effect:?}"
+        );
+        assert!(
+            effect.iter().map(|v| v[0]).max().unwrap_or(0) >= 14,
+            "short effect peak too small: {effect:?}"
+        );
+        // 短暂欠载推进滤波器衰减后，后续静默帧归零。
+        assert!(idle[78..142].iter().all(|&v| v == 0));
         assert_eq!(
             combined[10][13 + 10],
             0x21,
@@ -2209,6 +2929,183 @@ mod tests {
                 crate::report::bt_output_crc32(&r[..end])
             );
         }
+    }
+
+    #[test]
+    fn stream_reset_exits_audio_mode_stops_fake_monitor_forwarding_and_reprimes_cleanly() {
+        if !crate::opus::is_available() {
+            return;
+        }
+        let session = AudioSession::new(4);
+        session.update_output([0; 47]);
+        assert_eq!(session.revision.load(Ordering::Relaxed), 1);
+        session.bench_warmup.store(0, Ordering::Relaxed);
+        let monitor = crate::monitor::Monitor::new();
+        monitor.start(100).unwrap();
+        monitor.signal(true, true);
+        assert!(session.monitor.set(monitor.clone()).is_ok());
+
+        let running = Arc::new(AtomicBool::new(true));
+        let sink = Arc::new(PulseSink::default());
+        let worker = spawn_with_sink(
+            session.clone(),
+            sink.clone(),
+            running.clone(),
+            Config::default(),
+        )
+        .unwrap();
+
+        let pulse: Vec<i16> = (0..audio::FRAMES_PER_BLOCK)
+            .flat_map(|_| [1000i16, 1000, 4096, -8192])
+            .collect();
+        let raw_pulse = bytes(&pulse);
+        session.pcm.push_bytes(&raw_pulse, 0);
+
+        let initial_forwarded = wait_for_output(|| {
+            let sent_haptics =
+                sink.0.lock().unwrap().iter().any(|r| {
+                    r[0] == audio::REPORT_ID_COMBINED && r[78..142].iter().any(|&v| v != 0)
+                });
+            let mon_ready = {
+                let h = monitor.history.lock().unwrap();
+                h.last[5] != 0 && h.last[7] != 0
+            };
+            sent_haptics && mon_ready
+        });
+        assert!(initial_forwarded);
+
+        // 模拟 USB SET_INTERFACE(1, 0) 流关闭：重置世代并等待单次 0x31 退出音频模式。
+        let before_reset_len = sink.0.lock().unwrap().len();
+        session.reset();
+        monitor.reset();
+        let left_audio = wait_for_output(|| {
+            sink.0.lock().unwrap()[before_reset_len..]
+                .iter()
+                .any(|r| r[0] == crate::output::BT_REPORT_ID)
+        });
+        assert!(left_audio, "stream reset should exit audio mode via 0x31");
+
+        // 等待监视器后台线程排空 reset 前队列，再记录静默空转基线。
+        std::thread::sleep(Duration::from_millis(30));
+        let paused_report_len = sink.0.lock().unwrap().len();
+        let paused_mon_last = {
+            let h = monitor.history.lock().unwrap();
+            [h.last[5], h.last[6], h.last[7], h.last[8]]
+        };
+
+        // 流暂停期间静置 >10 拍：既不能继续发静音 0x36，也不能伪造监视器转发波形。
+        for timestamp in 0..30u32 {
+            let mut p = [0; 47];
+            p[32..36].copy_from_slice(&timestamp.to_le_bytes());
+            session.update_output(p);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(
+            sink.0.lock().unwrap().len(),
+            paused_report_len,
+            "paused stream after reset must not flood idle 0x36 or 0x31 reports"
+        );
+        {
+            let h = monitor.history.lock().unwrap();
+            assert_eq!(
+                [h.last[5], h.last[6], h.last[7], h.last[8]],
+                paused_mon_last,
+                "paused stream after reset must not fabricate forwarded monitor samples"
+            );
+        }
+
+        // 流暂停期间游戏的扳机状态更新仍应通过 0x31 立即送达，且不切回音频模式。
+        let mut trig = [0u8; 47];
+        trig[0] = 4;
+        trig[10] = 0x21;
+        session.update_output(trig);
+        let trig_sent = wait_for_output(|| sink.0.lock().unwrap().len() > paused_report_len);
+        assert!(trig_sent);
+        {
+            let reports = sink.0.lock().unwrap();
+            let tail = &reports[paused_report_len..];
+            assert!(tail.iter().all(|r| r[0] == crate::output::BT_REPORT_ID));
+            assert_eq!(tail.last().unwrap()[3 + 10], 0x21);
+        }
+
+        // 模拟 USB SET_INTERFACE(1, 1) 恢复流：推送新世代 PCM，必须干净重新 prime 并恢复触觉。
+        let before_resume_len = sink.0.lock().unwrap().len();
+        session.pcm.push_bytes(&raw_pulse, 1);
+        let resumed = wait_for_output(|| {
+            let reports = sink.0.lock().unwrap();
+            let tail = &reports[before_resume_len..];
+            let primed_again = tail.iter().any(|r| r[0] == audio::REPORT_ID_HAPTICS);
+            let haptics_again = tail
+                .iter()
+                .any(|r| r[0] == audio::REPORT_ID_COMBINED && r[78..142].iter().any(|&v| v != 0));
+            let mon_resumed = {
+                let h = monitor.history.lock().unwrap();
+                h.last[5] > paused_mon_last[0] && h.last[7] > paused_mon_last[2]
+            };
+            primed_again && haptics_again && mon_resumed
+        });
+
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        monitor.stop();
+        assert!(
+            resumed,
+            "stream resume after reset must re-prime and forward haptics"
+        );
+        let reports = sink.0.lock().unwrap();
+        let prime_count = reports
+            .iter()
+            .filter(|r| r[0] == audio::REPORT_ID_HAPTICS)
+            .count();
+        assert_eq!(prime_count, 2);
+    }
+
+    #[test]
+    fn microphone_keepalive_without_source_pcm_does_not_fabricate_monitor_forwarding() {
+        if !crate::opus::is_available() {
+            return;
+        }
+        let session = AudioSession::new(4);
+        session.bench_warmup.store(0, Ordering::Relaxed);
+        let monitor = crate::monitor::Monitor::new();
+        monitor.start(100).unwrap();
+        monitor.signal(true, true);
+        assert!(session.monitor.set(monitor.clone()).is_ok());
+
+        let running = Arc::new(AtomicBool::new(true));
+        let sink = Arc::new(PulseSink::default());
+        let cfg = Config {
+            microphone_enabled: true,
+            ..Config::default()
+        };
+        let worker = spawn_with_sink(session, sink.clone(), running.clone(), cfg).unwrap();
+
+        let keepalives = wait_for_output(|| {
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r[0] == audio::REPORT_ID_COMBINED)
+                .count()
+                >= 5
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        let forwarded_last = {
+            let h = monitor.history.lock().unwrap();
+            [h.last[5], h.last[6], h.last[7], h.last[8]]
+        };
+        monitor.stop();
+
+        assert!(
+            keepalives,
+            "microphone mode must still emit 0x36 keepalives"
+        );
+        assert_eq!(
+            forwarded_last, [0; 4],
+            "keepalive 0x36 without source PCM must not fabricate forwarded monitor waves"
+        );
     }
 }
 
@@ -2564,8 +3461,7 @@ mod bench {
             report.push_str(&format!(
                 "  {blocks:>3} 块（容量 {:>6} 样本）：保住 {delivered:>3} 块，丢 {dropped:>3} 块，\
                  最旧的可播放数据落后 {stale_blocks} 块 ≈ {:.0} ms\n",
-                blocks * audio::FRAMES_PER_BLOCK * 4,
-                stale_ms
+                pcm.limit, stale_ms
             ));
         }
         println!("E6 积压时缓冲容量的代价（一次塞入 {BURST} 块）\n{report}");

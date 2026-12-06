@@ -4,18 +4,475 @@ use crate::{
     config::Config,
     hid::HidDevice,
     hidhide,
-    report::{self, InputReport},
+    report::{self, InputReport, InputReportRef},
     viiper,
 };
+use crossbeam_queue::ArrayQueue;
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, RwLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThread() -> *mut std::ffi::c_void;
+    fn GetThreadPriority(thread: *mut std::ffi::c_void) -> i32;
+    fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+}
+
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+
+/// 提升输入桥接读线程优先级，减少游戏高负载抢占导致的 HID 环形队列积压。
+struct InputPriorityGuard(Option<i32>);
+impl InputPriorityGuard {
+    fn boost() -> Self {
+        unsafe {
+            let thread = GetCurrentThread();
+            let prev = GetThreadPriority(thread);
+            if prev != THREAD_PRIORITY_ERROR_RETURN
+                && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0
+            {
+                Self(Some(prev))
+            } else {
+                Self(None)
+            }
+        }
+    }
+}
+impl Drop for InputPriorityGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct InputTelemetry {
+    full: AtomicU64,
+    simple: AtomicU64,
+    gyro_x: AtomicI64,
+    gyro_y: AtomicI64,
+    gyro_z: AtomicI64,
+    immediate_reads: AtomicU64,
+    max_immediate_burst: AtomicU64,
+    max_input_gap_us: AtomicU64,
+    max_forward_us: AtomicU64,
+    mic_queue_drops: AtomicU64,
+}
+impl InputTelemetry {
+    fn store_gyro(&self, gyro: [i16; 3]) {
+        self.gyro_x.store(gyro[0] as i64, Ordering::Relaxed);
+        self.gyro_y.store(gyro[1] as i64, Ordering::Relaxed);
+        self.gyro_z.store(gyro[2] as i64, Ordering::Relaxed);
+    }
+    fn load_gyro(&self) -> [i16; 3] {
+        [
+            self.gyro_x.load(Ordering::Relaxed) as i16,
+            self.gyro_y.load(Ordering::Relaxed) as i16,
+            self.gyro_z.load(Ordering::Relaxed) as i16,
+        ]
+    }
+}
+
+struct MicWorker {
+    queue: Arc<ArrayQueue<[u8; 71]>>,
+    running: Arc<AtomicBool>,
+    thread: std::thread::Thread,
+    handle: Option<JoinHandle<()>>,
+    drops: Arc<InputTelemetry>,
+}
+impl MicWorker {
+    fn spawn(
+        mut mic: crate::microphone::Microphone,
+        device: Arc<viiper::Device>,
+        _server: Arc<viiper::Viiper>,
+        state: Arc<BridgeState>,
+        telemetry: Arc<InputTelemetry>,
+        initial_buffer_ms: u32,
+    ) -> Result<Self, String> {
+        let queue = Arc::new(ArrayQueue::<[u8; 71]>::new(16));
+        let running = Arc::new(AtomicBool::new(true));
+        let q = queue.clone();
+        let r = running.clone();
+        let handle = std::thread::Builder::new()
+            .name("opends-mic".into())
+            .spawn(move || {
+                // 保持 _server 存活直到本线程退出，避免超时析构时销毁底层服务。
+                let _keep_server = _server;
+                let mut mic_buffer_ms = initial_buffer_ms;
+                let mut mic_stats_at = Instant::now();
+                while r.load(Ordering::Acquire) {
+                    let mut processed = false;
+                    while let Some(packet) = q.pop() {
+                        processed = true;
+                        let wanted = state.monitor.microphone_buffer_ms.load(Ordering::Relaxed);
+                        if wanted != mic_buffer_ms && device.microphone_buffer(wanted) {
+                            mic_buffer_ms = wanted;
+                            state.log_message(
+                                crate::i18n::MessageId::bridge_microphone_safety_buffer_changed_to_ms,
+                                crate::tr!(
+                                    bridge_microphone_safety_buffer_changed_to_ms,
+                                    milliseconds = crate::i18n_arg!(wanted)
+                                ),
+                            );
+                        }
+                        if mic_stats_at.elapsed() >= Duration::from_millis(250) {
+                            if let Some(s) = device.microphone_stats() {
+                                state.monitor.mic_buffered.store(s[0], Ordering::Relaxed);
+                                state.monitor.mic_underruns.store(s[1], Ordering::Relaxed);
+                                state.monitor.mic_dropped.store(s[2], Ordering::Relaxed);
+                            }
+                            mic_stats_at = Instant::now();
+                        }
+                        mic.set_gain_db(
+                            state.monitor.microphone_gain_db.load(Ordering::Relaxed) as u8,
+                        );
+                        state.monitor.mic_packets.fetch_add(1, Ordering::Relaxed);
+                        if !mic.decode_observed(
+                            &packet,
+                            state.monitor.wants(4),
+                            |pcm, forwarded| {
+                                if !forwarded {
+                                    state
+                                        .monitor
+                                        .mic_samples
+                                        .fetch_add(pcm.len() as u64, Ordering::Relaxed);
+                                }
+                                state
+                                    .monitor
+                                    .pcm(if forwarded { 4 } else { 3 }, 1, 48000, pcm)
+                            },
+                            |frame| {
+                                let ok = device.send_microphone(frame);
+                                if ok {
+                                    state.monitor.mic_usb_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ok
+                            },
+                        ) {
+                            state.monitor.mic_failed();
+                        }
+                    }
+                    if !r.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !processed {
+                        std::thread::park_timeout(Duration::from_millis(25));
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let thread = handle.thread().clone();
+        Ok(Self {
+            queue,
+            running,
+            thread,
+            handle: Some(handle),
+            drops: telemetry,
+        })
+    }
+
+    fn submit(&self, packet: &[u8]) {
+        if packet.len() != 71 {
+            return;
+        }
+        let mut buf = [0u8; 71];
+        buf.copy_from_slice(packet);
+        if self.queue.push(buf).is_err() {
+            self.drops.mic_queue_drops.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.thread.unpark();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.thread.unpark();
+        if let Some(h) = self.handle.take() {
+            let _ = crate::shutdown::join(h);
+        }
+    }
+}
+
+struct MaintWorker {
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    running: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+impl MaintWorker {
+    fn spawn(
+        state: Arc<BridgeState>,
+        audio: Arc<AudioSession>,
+        telemetry: Arc<InputTelemetry>,
+        hider: Option<Arc<Mutex<hidhide::Hider>>>,
+        cfg: Config,
+    ) -> Result<Self, String> {
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let running = Arc::new(AtomicBool::new(true));
+        let w = wake.clone();
+        let r = running.clone();
+        let handle = std::thread::Builder::new()
+            .name("opends-maint".into())
+            .spawn(move || {
+                let mut last_hidhide_check = Instant::now();
+                let mut diagnostic = Instant::now();
+                let mut old_blocks = 0u64;
+                let mut old_outputs = 0u64;
+                let mut old_callbacks = 0u64;
+                let mut logged_light_request = false;
+                #[cfg(all(feature = "hid-drop-experiment", feature = "feedback-timing-trace"))]
+                let mut logged_expirations = 0u64;
+                #[cfg(all(
+                    feature = "idle-feedback-experiment",
+                    feature = "feedback-timing-trace"
+                ))]
+                let mut logged_idle_resumes = 0u64;
+                #[cfg(all(
+                    feature = "paired-feedback-experiment",
+                    feature = "feedback-timing-trace"
+                ))]
+                let mut logged_sweeps = 0u64;
+                while r.load(Ordering::Acquire) {
+                    let (lock, cv) = &*w;
+                    if let Ok(guard) = lock.lock() {
+                        if !*guard && r.load(Ordering::Acquire) {
+                            let _ = cv.wait_timeout(guard, Duration::from_millis(250));
+                        }
+                    }
+                    if !r.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !logged_light_request
+                        && audio.stats.light_requests.load(Ordering::Acquire) != 0
+                    {
+                        let flags = audio
+                            .stats
+                            .last_light_request
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes();
+                        state.log_message(
+                            crate::i18n::MessageId::bridge_lightbar_feedback,
+                            crate::tr!(
+                                bridge_lightbar_feedback,
+                                flags = format!("{:02X}/{:02X}", flags[0], flags[1]),
+                                fade = flags[2],
+                                brightness = flags[3],
+                                rgb = format!("{:02X}{:02X}{:02X}", flags[4], flags[5], flags[6]),
+                                writes = audio.stats.light_writes.load(Ordering::Relaxed)
+                            ),
+                        );
+                        logged_light_request = true;
+                    }
+                    if last_hidhide_check.elapsed() >= Duration::from_secs(5) {
+                        if let Some(h) = hider.as_ref() {
+                            if let Ok(guard) = h.try_lock() {
+                                state
+                                    .hidhide_healthy
+                                    .store(guard.is_active(), Ordering::Release);
+                            }
+                        } else {
+                            state.hidhide_healthy.store(false, Ordering::Release);
+                        }
+                        last_hidhide_check = Instant::now();
+                    }
+                    let blocks = audio.stats.blocks.load(Ordering::Relaxed);
+                    let outputs = audio.stats.output_frames.load(Ordering::Relaxed);
+                    let callbacks = audio.stats.received_output.load(Ordering::Relaxed);
+                    state
+                        .output_callbacks
+                        .fetch_add(callbacks.saturating_sub(old_callbacks), Ordering::Relaxed);
+                    old_callbacks = callbacks;
+                    state
+                        .audio_blocks
+                        .fetch_add(blocks.saturating_sub(old_blocks), Ordering::Relaxed);
+                    state
+                        .output_frames
+                        .fetch_add(outputs.saturating_sub(old_outputs), Ordering::Relaxed);
+                    old_blocks = blocks;
+                    old_outputs = outputs;
+                    #[cfg(all(feature = "hid-drop-experiment", feature = "feedback-timing-trace"))]
+                    {
+                        let stats = &audio.stats;
+                        let expired = stats.expired_reports.load(Ordering::Acquire);
+                        if expired != logged_expirations {
+                            state.log(format!(
+                                "[hid-drop-experiment] expired_reports={expired} skipped_pcm_frames={} skipped_haptic_frames={}",
+                                stats.skipped_pcm_frames.load(Ordering::Relaxed),
+                                stats.skipped_haptic_frames.load(Ordering::Relaxed),
+                            ));
+                            logged_expirations = expired;
+                        }
+                    }
+                    #[cfg(all(
+                        feature = "idle-feedback-experiment",
+                        feature = "feedback-timing-trace"
+                    ))]
+                    {
+                        let stats = &audio.stats;
+                        let resumes = stats.idle_data_resumes.load(Ordering::Relaxed);
+                        if resumes != logged_idle_resumes {
+                            state.log(format!(
+                                "[idle-feedback-experiment] data_resumes={resumes} silent_reports_elided={}",
+                                stats.idle_reports_elided.load(Ordering::Relaxed),
+                            ));
+                            logged_idle_resumes = resumes;
+                        }
+                    }
+                    #[cfg(all(
+                        feature = "paired-feedback-experiment",
+                        feature = "feedback-timing-trace"
+                    ))]
+                    {
+                        let stats = &audio.stats;
+                        let sweeps = stats.completed_sweeps.load(Ordering::Acquire);
+                        if sweeps != logged_sweeps {
+                            state.log(format!(
+                                "[paired-sweep] sweep={sweeps} paired_reports={} microphone_enabled={} device_buffer={}",
+                                stats.last_sweep_pairs.load(Ordering::Relaxed),
+                                cfg.microphone_enabled,
+                                state.paired_device_buffer.load(Ordering::Relaxed),
+                            ));
+                            logged_sweeps = sweeps;
+                        }
+                    }
+                    #[cfg(feature = "feedback-timing-trace")]
+                    if let Some(t) = audio
+                        .sweep_trace
+                        .lock()
+                        .ok()
+                        .and_then(|mut trace| trace.take())
+                    {
+                        state.log(format!(
+                            "[feedback-timing-trace] sweep={} attempts={} pairs={} failed={} writes_over_budget={} gaps_over_budget={} max_write_us={} write_report={} write_id=0x{:02X} max_gap_us={} max_gap_late_us={} gap_expected_us={} gap_after_report={}",
+                            t.number, t.attempts, t.paired, t.failed, t.write_over_budget, t.gap_over_budget,
+                            t.max_write_us, t.max_write_report, t.max_write_id, t.max_gap_us, t.max_gap_late_us,
+                            t.max_gap_expected_us, t.max_gap_after_report,
+                        ));
+                    }
+                    if diagnostic.elapsed() >= Duration::from_secs(60) {
+                        let _ = &cfg;
+                        state.log_message(
+                            crate::i18n::MessageId::bridge_microphone_audio_flags_header_opus_packets_decoded,
+                            crate::tr!(
+                                bridge_microphone_audio_flags_header_opus_packets_decoded,
+                                flags = crate::i18n_arg!(state.monitor.mic_tagged.load(Ordering::Relaxed)),
+                                header = format!("{:02X}", state.monitor.mic_prefix.load(Ordering::Relaxed)),
+                                packets = crate::i18n_arg!(state.monitor.mic_packets.load(Ordering::Relaxed)),
+                                samples = crate::i18n_arg!(state.monitor.mic_samples.load(Ordering::Relaxed)),
+                                frames = crate::i18n_arg!(state.monitor.mic_usb_frames.load(Ordering::Relaxed))
+                            ),
+                        );
+                        let raw = audio
+                            .stats
+                            .last_output
+                            .load(Ordering::Relaxed)
+                            .to_le_bytes();
+                        state.log_message(
+                            crate::i18n::MessageId::bridge_diagnostics_full_input_simple_input_gyro_game,
+                            crate::tr!(
+                                bridge_diagnostics_full_input_simple_input_gyro_game,
+                                full = crate::i18n_arg!(telemetry.full.load(Ordering::Relaxed)),
+                                simple = crate::i18n_arg!(telemetry.simple.load(Ordering::Relaxed)),
+                                gyro = format!("{:?}", telemetry.load_gyro()),
+                                callbacks = crate::i18n_arg!(callbacks),
+                                rumble = crate::i18n_arg!(audio.stats.rumble_updates.load(Ordering::Relaxed)),
+                                haptics = crate::i18n_arg!(audio.stats.haptics_nonzero.load(Ordering::Relaxed)),
+                                audio = crate::i18n_arg!(audio.stats.pcm_callbacks.load(Ordering::Relaxed)),
+                                flags = format!("{:02X}", raw[0]),
+                                motor_left = crate::i18n_arg!(raw[3]),
+                                motor_right = crate::i18n_arg!(raw[2]),
+                                outputs = crate::i18n_arg!(outputs),
+                                failures = crate::i18n_arg!(audio.stats.write_fail.load(Ordering::Relaxed))
+                            ),
+                        );
+                        state.log_message(
+                            crate::i18n::MessageId::bridge_audio_batches_max_b_rejected_nonzero_encoding,
+                            crate::tr!(
+                                bridge_audio_batches_max_b_rejected_nonzero_encoding,
+                                bytes = crate::i18n_arg!(audio.stats.pcm_max_bytes.load(Ordering::Relaxed)),
+                                rejected = crate::i18n_arg!(audio.stats.pcm_rejected.load(Ordering::Relaxed)),
+                                nonzero = crate::i18n_arg!(audio.stats.pcm_nonzero.load(Ordering::Relaxed)),
+                                failures = crate::i18n_arg!(audio.stats.encode_fail.load(Ordering::Relaxed))
+                            ),
+                        );
+                        let stats = &audio.stats;
+                        state.log_message(
+                            crate::i18n::MessageId::bridge_feedback_metrics,
+                            crate::tr!(
+                                bridge_feedback_metrics,
+                                mmcss = crate::i18n_arg!(stats.mmcss_active.load(Ordering::Relaxed)),
+                                wake = crate::i18n_arg!(stats.wake_max_us.swap(0, Ordering::Relaxed)),
+                                encode = crate::i18n_arg!(stats.encode_max_us.swap(0, Ordering::Relaxed)),
+                                write = crate::i18n_arg!(stats.write_max_us.swap(0, Ordering::Relaxed)),
+                                slow_audio = crate::i18n_arg!(stats.slow_audio_writes.swap(0, Ordering::Relaxed)),
+                                slow_control = crate::i18n_arg!(stats.slow_control_writes.swap(0, Ordering::Relaxed)),
+                                pcm_contention = crate::i18n_arg!(audio.pcm.contention_drops.load(Ordering::Relaxed)),
+                                pcm_overflow = crate::i18n_arg!(audio.pcm.overflow_drops.load(Ordering::Relaxed)),
+                                haptics_contention = crate::i18n_arg!(audio.haptics.contention_drops.load(Ordering::Relaxed)),
+                                haptics_overflow = crate::i18n_arg!(audio.haptics.overflow_drops.load(Ordering::Relaxed))
+                            ),
+                        );
+                        let merged = stats.merged_audio_meta.load(Ordering::Relaxed).to_le_bytes();
+                        state.log(format!(
+                            "[bridge-latency-metrics] immediate_reads={} max_burst={} max_gap_us={} max_forward_us={} mic_queue_drops={} pcm_max_frames={} haptics_max_frames={} pcm_trimmed={} haptics_trimmed={} pcm_ovf_frames={} hap_ovf_frames={} underruns={} game_flags0=0x{:02X} game_spk_vol={} game_route=0x{:02X} eff_route=0x{:02X} eff_spk_vol={}",
+                            telemetry.immediate_reads.swap(0, Ordering::Relaxed),
+                            telemetry.max_immediate_burst.swap(0, Ordering::Relaxed),
+                            telemetry.max_input_gap_us.swap(0, Ordering::Relaxed),
+                            telemetry.max_forward_us.swap(0, Ordering::Relaxed),
+                            telemetry.mic_queue_drops.load(Ordering::Relaxed),
+                            audio.pcm.max_queued_frames.swap(0, Ordering::Relaxed),
+                            audio.haptics.max_queued_frames.swap(0, Ordering::Relaxed),
+                            audio.pcm.trimmed_frames.load(Ordering::Relaxed),
+                            audio.haptics.trimmed_frames.load(Ordering::Relaxed),
+                            audio.pcm.overflow_frames.load(Ordering::Relaxed),
+                            audio.haptics.overflow_frames.load(Ordering::Relaxed),
+                            stats.underruns.load(Ordering::Relaxed),
+                            merged[0],
+                            merged[1],
+                            merged[2],
+                            state.monitor.route.load(Ordering::Relaxed),
+                            state.monitor.volume.load(Ordering::Relaxed),
+                        ));
+                        #[cfg(all(feature = "paired-feedback-experiment", feature = "feedback-timing-trace"))]
+                        state.log(format!(
+                            "[paired-feedback-experiment] paired_reports={} output_reports={} media_blocks={}",
+                            stats.paired_reports.load(Ordering::Relaxed),
+                            outputs,
+                            blocks,
+                        ));
+                        diagnostic = Instant::now();
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            wake,
+            running,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop_and_join(&mut self) {
+        self.running.store(false, Ordering::Release);
+        let (lock, cv) = &*self.wake;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cv.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = crate::shutdown::join(h);
+        }
+    }
+}
 
 const STABLE_CONNECTION: Duration = Duration::from_secs(5);
 
@@ -24,18 +481,36 @@ pub struct ConnectionIssue {
     pub error: String,
     pub connected_for: Option<Duration>,
     pub resource_busy: bool,
+    pub hidhide_active: bool,
 }
 impl ConnectionIssue {
     pub fn detail(&self) -> String {
         if self.resource_busy {
-            return crate::tr!(bridge_connection_resource_busy, error = self.error.as_str());
+            return if self.hidhide_active {
+                crate::tr!(
+                    bridge_connection_resource_busy_hidden,
+                    error = self.error.as_str()
+                )
+            } else {
+                crate::tr!(bridge_connection_resource_busy, error = self.error.as_str())
+            };
         }
         match self.connected_for {
-            Some(age) if age < STABLE_CONNECTION => crate::tr!(
-                bridge_connection_lost_immediately,
-                milliseconds = crate::i18n_arg!(age.as_millis()),
-                error = self.error.as_str()
-            ),
+            Some(age) if age < STABLE_CONNECTION => {
+                if self.hidhide_active {
+                    crate::tr!(
+                        bridge_connection_lost_immediately_hidden,
+                        milliseconds = crate::i18n_arg!(age.as_millis()),
+                        error = self.error.as_str()
+                    )
+                } else {
+                    crate::tr!(
+                        bridge_connection_lost_immediately,
+                        milliseconds = crate::i18n_arg!(age.as_millis()),
+                        error = self.error.as_str()
+                    )
+                }
+            }
             Some(age) => crate::tr!(
                 bridge_connection_lost,
                 seconds = crate::i18n_arg!(age.as_secs()),
@@ -93,11 +568,18 @@ impl BridgeState {
             session.request_feedback_test(test);
         }
     }
-    fn session_failed(&self, error: String, connected_for: Option<Duration>, resource_busy: bool) {
+    fn session_failed(
+        &self,
+        error: String,
+        connected_for: Option<Duration>,
+        resource_busy: bool,
+        hidhide_active: bool,
+    ) {
         let issue = ConnectionIssue {
             error,
             connected_for,
             resource_busy,
+            hidhide_active,
         };
         self.log_message(
             crate::i18n::MessageId::bridge_connection_diagnostic,
@@ -307,6 +789,9 @@ extern "C" fn on_audio(handle: usize, p: *const u8, len: usize) {
             if data.iter().any(|&b| b != 0) {
                 s.stats.pcm_nonzero.fetch_add(1, Ordering::Relaxed);
             }
+            if data.chunks_exact(8).any(|f| f[4..8] != [0, 0, 0, 0]) {
+                s.stats.haptics_nonzero.fetch_add(1, Ordering::Relaxed);
+            }
             let generation = s.generation.load(Ordering::Acquire);
             if s.forward_pcm.load(Ordering::Relaxed) {
                 s.pcm.push_bytes(data, generation);
@@ -321,6 +806,7 @@ extern "C" fn on_audio(handle: usize, p: *const u8, len: usize) {
         }
     }
 }
+#[cfg(test)]
 extern "C" fn on_haptics(handle: usize, p: *const u8, len: usize) {
     if !p.is_null() && len > 0 && len <= 32768 && len % 4 == 0 {
         callback(handle, |s| {
@@ -347,13 +833,42 @@ extern "C" fn on_reset(handle: usize) {
     });
 }
 
+fn restore_hiding(hider: &mut Option<Arc<Mutex<hidhide::Hider>>>, state: &BridgeState) {
+    if let Some(h) = hider.take() {
+        let locked = if crate::shutdown::ending() {
+            // HidHide 控制句柄不可重复打开：若维护线程正短时持锁，在关机预算内短暂重试复用现有句柄。
+            let deadline = Instant::now() + Duration::from_millis(200);
+            loop {
+                if let Ok(guard) = h.try_lock() {
+                    break Some(guard);
+                }
+                if Instant::now() >= deadline {
+                    *hider = Some(h);
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            h.lock().ok()
+        };
+        if let Some(mut guard) = locked {
+            if let Err(e) = guard.restore() {
+                state.error(e);
+            }
+        }
+    }
+    state.hidhide_healthy.store(false, Ordering::Release);
+}
+
 struct Session<'a> {
-    device: viiper::Device,
+    device: Arc<viiper::Device>,
     // server 必须比 device 活得更久，按字段声明顺序析构。
-    _server: viiper::Viiper,
-    hider: &'a mut Option<hidhide::Hider>,
+    _server: Arc<viiper::Viiper>,
+    hider: &'a mut Option<Arc<Mutex<hidhide::Hider>>>,
     output_running: Arc<AtomicBool>,
     output: Option<JoinHandle<()>>,
+    mic: Option<MicWorker>,
+    maint: Option<MaintWorker>,
     state: Arc<BridgeState>,
     ude_port: Option<u32>,
     usbip_exe: std::path::PathBuf,
@@ -361,10 +876,17 @@ struct Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.state.monitor.battery.disconnect();
-        // During OS shutdown, release hiding before potentially slow DLL/driver
-        // teardown. Normal disconnects retain the usual virtual-then-physical order.
+        // During OS shutdown, release hiding FIRST before potentially slow
+        // worker joins or DLL/driver teardown can consume the shutdown budget.
+        // During normal reconnects, hiding stays active until run() finishes.
         if crate::shutdown::ending() {
             restore_hiding(self.hider, &self.state);
+        }
+        if let Some(mut maint) = self.maint.take() {
+            maint.stop_and_join();
+        }
+        if let Some(mut mic) = self.mic.take() {
+            mic.stop_and_join();
         }
         let _ = self.device.send_raw_report(&report::neutral_usb_report());
         if !self.device.clear_callbacks() {
@@ -395,15 +917,10 @@ impl Drop for Session<'_> {
                 crate::tr!(bridge_could_not_remove_virtual_device_check_the).into(),
             );
         }
-    }
-}
-fn restore_hiding(hider: &mut Option<hidhide::Hider>, state: &BridgeState) {
-    if let Some(mut guard) = hider.take() {
-        if let Err(e) = guard.restore() {
-            state.error(e);
+        if crate::shutdown::ending() {
+            restore_hiding(self.hider, &self.state);
         }
     }
-    state.hidhide_healthy.store(false, Ordering::Release);
 }
 
 fn expired(start: Instant, limit: Option<Duration>, state: &BridgeState) -> bool {
@@ -537,7 +1054,7 @@ fn set_bluetooth(enabled: bool, cancelled: impl Fn() -> bool) -> bool {
 }
 fn run(cfg: Config, state: &Arc<BridgeState>, limit: Option<Duration>) -> Result<(), String> {
     let started = Instant::now();
-    let mut hider = None;
+    let mut hider: Option<Arc<Mutex<hidhide::Hider>>> = None;
     let cache = Config::path().with_extension("last-controller");
     let mut hidden_path = if cfg.device_path.is_empty() {
         std::fs::read_to_string(&cache).unwrap_or_default()
@@ -548,7 +1065,7 @@ fn run(cfg: Config, state: &Arc<BridgeState>, limit: Option<Duration>) -> Result
         hidhide::recover_if_needed()?;
         // The saved interface path identifies the device even while it is offline.
         if let Some(id) = hidhide::interface_path_to_instance_id(&hidden_path) {
-            hider = Some(hidhide::Hider::engage(&[id])?);
+            hider = Some(Arc::new(Mutex::new(hidhide::Hider::engage(&[id])?)));
             state.hidhide_healthy.store(true, Ordering::Release);
             state.log_message(
                 crate::i18n::MessageId::bridge_saved_controller_hidden_before_waiting,
@@ -581,7 +1098,7 @@ fn run_connections(
     state: &Arc<BridgeState>,
     started: Instant,
     limit: Option<Duration>,
-    hider: &mut Option<hidhide::Hider>,
+    hider: &mut Option<Arc<Mutex<hidhide::Hider>>>,
     hidden_path: &mut String,
     cache: &std::path::Path,
 ) -> Result<(), String> {
@@ -632,13 +1149,16 @@ fn run_connections(
         waiting = false;
         if cfg.hide_device && (hider.is_none() || !physical.path.eq_ignore_ascii_case(hidden_path))
         {
-            if let Some(mut old) = hider.take() {
-                old.restore()?;
+            if let Some(old) = hider.take() {
+                let mut guard = old
+                    .lock()
+                    .map_err(|_| crate::tr!(hidhide_could_not_read_hidhide_state).to_string())?;
+                guard.restore()?;
             }
             let id = hidhide::interface_path_to_instance_id(&physical.path).ok_or(crate::tr!(
                 bridge_could_not_identify_the_physical_device_instance
             ))?;
-            *hider = Some(hidhide::Hider::engage(&[id])?);
+            *hider = Some(Arc::new(Mutex::new(hidhide::Hider::engage(&[id])?)));
             hidden_path.clone_from(&physical.path);
             state.hidhide_healthy.store(true, Ordering::Release);
         }
@@ -666,7 +1186,12 @@ fn run_connections(
                 // Cleanup time is not evidence of a stable input connection.
                 let age = progress.connected_for;
                 if !expired(started, limit, state) {
-                    state.session_failed(e.clone(), age, progress.resource_busy);
+                    state.session_failed(
+                        e.clone(),
+                        age,
+                        progress.resource_busy,
+                        cfg.reconnect && hider.is_some(),
+                    );
                 }
                 if !cfg.reconnect {
                     return Err(e);
@@ -700,7 +1225,7 @@ fn run_session(
     started: Instant,
     limit: Option<Duration>,
     progress: &mut SessionProgress,
-    hider: &mut Option<hidhide::Hider>,
+    hider: &mut Option<Arc<Mutex<hidhide::Hider>>>,
     cache: &std::path::Path,
 ) -> Result<(), String> {
     if probe_input(
@@ -846,11 +1371,13 @@ fn run_session(
         ),
     );
     let mut session = Session {
-        device,
-        _server: server,
+        device: Arc::new(device),
+        _server: Arc::new(server),
         hider,
         output_running: Arc::new(AtomicBool::new(true)),
         output: None,
+        mic: None,
+        maint: None,
         state: state.clone(),
         ude_port: None,
         usbip_exe,
@@ -887,8 +1414,9 @@ fn run_session(
     }
     let mut audio_subscribed = cfg.audio_enabled || cfg.haptics_enabled || state.monitor.wants(0);
     if audio_subscribed {
+        // 仅订阅 4 声道主音频与重置回调：后两路触觉直接由同一 4 声道块提取，
+        // 避免双回调队列竞态导致触觉错位或重复播放。
         if !session.device.set_audio_callback(on_audio)
-            || !session.device.set_haptics_callback(on_haptics)
             || !session.device.set_reset_callback(on_reset)
         {
             return Err(crate::tr!(bridge_libviiper_does_not_support_audio_haptics_or).into());
@@ -932,28 +1460,7 @@ fn run_session(
         crate::i18n::MessageId::bridge_bridge_connected_input_output_and_audio_are,
         crate::tr!(bridge_bridge_connected_input_output_and_audio_are),
     );
-    let mut last_valid = Instant::now();
-    let mut last_stats = Instant::now();
-    let mut logged_light_request = false;
-    #[cfg(all(feature = "hid-drop-experiment", feature = "feedback-timing-trace"))]
-    let mut logged_expirations = 0;
-    #[cfg(all(
-        feature = "idle-feedback-experiment",
-        feature = "feedback-timing-trace"
-    ))]
-    let mut logged_idle_resumes = 0;
-    #[cfg(all(
-        feature = "paired-feedback-experiment",
-        feature = "feedback-timing-trace"
-    ))]
-    let mut logged_sweeps = 0;
-    let mut last_hidhide_check = Instant::now();
-    let mut old_blocks = 0;
-    let mut old_outputs = 0;
-    let mut old_callbacks = 0;
-    let mut diagnostic = Instant::now();
-    let (mut full, mut simple) = (0u64, 0u64);
-    let mut mic_buffer_ms = cfg.microphone_buffer_ms as u32;
+    let mic_buffer_ms = cfg.microphone_buffer_ms as u32;
     state
         .monitor
         .microphone_buffer_ms
@@ -964,22 +1471,41 @@ fn run_session(
     state.monitor.mic_buffered.store(0, Ordering::Relaxed);
     state.monitor.mic_underruns.store(0, Ordering::Relaxed);
     state.monitor.mic_dropped.store(0, Ordering::Relaxed);
-    let mut mic_stats_at = Instant::now();
-    let mut gyro = [0i16; 3];
-    let mut microphone = if cfg.microphone_enabled {
+
+    let telemetry = Arc::new(InputTelemetry::default());
+    if cfg.microphone_enabled {
         let mut mic = crate::microphone::Microphone::new()
             .ok_or(crate::tr!(bridge_could_not_create_microphone_decoder))?;
         mic.set_test_capture(state.monitor.mic_test_capture.clone());
-        Some(mic)
-    } else {
-        None
-    };
+        session.mic = Some(MicWorker::spawn(
+            mic,
+            session.device.clone(),
+            session._server.clone(),
+            state.clone(),
+            telemetry.clone(),
+            mic_buffer_ms,
+        )?);
+    }
+    session.maint = Some(MaintWorker::spawn(
+        state.clone(),
+        audio.clone(),
+        telemetry.clone(),
+        session.hider.as_ref().cloned(),
+        cfg.clone(),
+    )?);
+
+    let _input_priority = InputPriorityGuard::boost();
+    let session_frames_start = state.frames_out.load(Ordering::Relaxed);
+    let mut raw = Vec::with_capacity(physical.input_len.max(78) as usize);
+    let mut last_valid = Instant::now();
+    let mut prev_input_at: Option<Instant> = None;
+    let mut immediate_burst = 0u64;
     while !expired(started, limit, state) {
         let subscribe = cfg.audio_enabled || cfg.haptics_enabled || state.monitor.wants(0);
         if subscribe != audio_subscribed {
             if !session
                 .device
-                .monitor_audio_callbacks(subscribe, on_audio, on_haptics, on_reset)
+                .monitor_audio_callbacks(subscribe, on_audio, on_reset)
             {
                 return Err(crate::tr!(bridge_could_not_update_audio_monitor_subscription).into());
             }
@@ -993,289 +1519,106 @@ fn run_session(
         if last_valid.elapsed() >= Duration::from_secs(3) {
             return Err(crate::tr!(bridge_no_valid_controller_input_for_3_seconds).into());
         }
-        match physical.read_result(20) {
-            Ok(Some(data)) => {
+        match physical.read_into(20, &mut raw) {
+            Ok(Some(immediate)) => {
+                let read_at = Instant::now();
                 state.frames_in.fetch_add(1, Ordering::Relaxed);
-                if data.first() == Some(&0x31) && !report::verify_input_crc(&data) {
+                if immediate {
+                    immediate_burst += 1;
+                    telemetry.immediate_reads.fetch_add(1, Ordering::Relaxed);
+                    telemetry
+                        .max_immediate_burst
+                        .fetch_max(immediate_burst, Ordering::Relaxed);
+                } else {
+                    immediate_burst = 0;
+                }
+                if raw.first() == Some(&0x31) && !report::verify_input_crc(&raw) {
                     state.invalid_frames.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let Some(report) = InputReport::new(data) else {
+                let Some(report) = InputReportRef::new(&raw) else {
                     state.invalid_frames.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 if report.has_audio_payload() {
-                    let wanted = state.monitor.microphone_buffer_ms.load(Ordering::Relaxed);
-                    if wanted != mic_buffer_ms && session.device.microphone_buffer(wanted) {
-                        mic_buffer_ms = wanted;
-                        state.log_message(
-                            crate::i18n::MessageId::bridge_microphone_safety_buffer_changed_to_ms,
-                            crate::tr!(
-                                bridge_microphone_safety_buffer_changed_to_ms,
-                                milliseconds = crate::i18n_arg!(wanted)
-                            ),
-                        );
-                    }
-                    if mic_stats_at.elapsed() >= Duration::from_millis(250) {
-                        if let Some(s) = session.device.microphone_stats() {
-                            state.monitor.mic_buffered.store(s[0], Ordering::Relaxed);
-                            state.monitor.mic_underruns.store(s[1], Ordering::Relaxed);
-                            state.monitor.mic_dropped.store(s[2], Ordering::Relaxed);
-                        }
-                        mic_stats_at = Instant::now();
-                    }
                     state.monitor.mic_tagged.fetch_add(1, Ordering::Relaxed);
                     state
                         .monitor
                         .mic_prefix
                         .store(report.data[2] as u32, Ordering::Relaxed);
-                    if let (Some(mic), Some(packet)) =
-                        (microphone.as_mut(), report.microphone_frame())
+                    if let (Some(worker), Some(packet)) = (&session.mic, report.microphone_frame())
                     {
-                        mic.set_gain_db(
-                            state.monitor.microphone_gain_db.load(Ordering::Relaxed) as u8
-                        );
-                        state.monitor.mic_packets.fetch_add(1, Ordering::Relaxed);
-                        if !mic.decode_observed(
-                            packet,
-                            state.monitor.wants(4),
-                            |pcm, forwarded| {
-                                if !forwarded {
-                                    state
-                                        .monitor
-                                        .mic_samples
-                                        .fetch_add(pcm.len() as u64, Ordering::Relaxed);
-                                }
-                                state
-                                    .monitor
-                                    .pcm(if forwarded { 4 } else { 3 }, 1, 48000, pcm)
-                            },
-                            |frame| {
-                                let ok = session.device.send_microphone(frame);
-                                if ok {
-                                    state.monitor.mic_usb_frames.fetch_add(1, Ordering::Relaxed);
-                                }
-                                ok
-                            },
-                        ) {
-                            state.monitor.mic_failed();
-                        }
+                        worker.submit(packet);
                     }
                     continue;
                 }
+                // 先发布到虚拟设备，再做可选解析和监视采样，压低关键路径延迟。
+                if let Some(mut usb) = report.usb_payload() {
+                    let age = attached_at.elapsed();
+                    guide.apply(&mut usb, age);
+                    if !session.device.send_raw_report(&usb) {
+                        return Err(crate::tr!(bridge_could_not_submit_virtual_device_input).into());
+                    }
+                    telemetry
+                        .max_forward_us
+                        .fetch_max(read_at.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    if let Some(prev) = prev_input_at.replace(read_at) {
+                        telemetry.max_input_gap_us.fetch_max(
+                            read_at.duration_since(prev).as_micros() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    state.frames_out.fetch_add(1, Ordering::Relaxed);
+                    last_valid = read_at;
+                    progress.connected_for = Some(age);
+                    if !stable {
+                        stable = state.confirm_stable_connection(age);
+                    }
+                } else {
+                    state.invalid_frames.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(s) = report.parse() {
-                    if let Some(raw) = report.battery_byte() {
-                        state.monitor.battery.observe(raw);
+                    if let Some(byte) = report.battery_byte() {
+                        state.monitor.battery.observe(byte);
                     }
                     state.monitor.input(s);
-                    gyro = s.motion.gyro;
+                    telemetry.store_gyro(s.motion.gyro);
                     if report.is_full_bluetooth() {
-                        full += 1;
+                        telemetry.full.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        simple += 1;
+                        telemetry.simple.fetch_add(1, Ordering::Relaxed);
                     }
                     audio
                         .headset
                         .store(s.connection & 1 != 0, Ordering::Relaxed);
                 }
-                if let Some(mut usb) = report.usb_payload() {
-                    guide.apply(&mut usb, attached_at.elapsed());
-                    if !session.device.send_raw_report(&usb) {
-                        return Err(crate::tr!(bridge_could_not_submit_virtual_device_input).into());
-                    }
-                    state.frames_out.fetch_add(1, Ordering::Relaxed);
-                    last_valid = Instant::now();
-                    progress.connected_for = Some(attached_at.elapsed());
-                    if !stable {
-                        stable = state.confirm_stable_connection(attached_at.elapsed());
-                    }
-                } else {
-                    state.invalid_frames.fetch_add(1, Ordering::Relaxed);
-                }
             }
             Ok(None) => {
+                immediate_burst = 0;
                 if last_valid.elapsed() >= Duration::from_secs(3) {
                     return Err(crate::tr!(bridge_no_valid_controller_input_for_3_seconds).into());
                 }
             }
             Err(e) => {
+                state.log(format!(
+                    "[bridge-read-error] age_ms={} frames_out={} callbacks={} pcm_cb={} haptics_nz={} outputs={} write_fail={} last_write_id=0x{:02X} os_err={:?}",
+                    attached_at.elapsed().as_millis(),
+                    state
+                        .frames_out
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(session_frames_start),
+                    audio.stats.received_output.load(Ordering::Relaxed),
+                    audio.stats.pcm_callbacks.load(Ordering::Relaxed),
+                    audio.stats.haptics_nonzero.load(Ordering::Relaxed),
+                    audio.stats.output_frames.load(Ordering::Relaxed),
+                    audio.stats.write_fail.load(Ordering::Relaxed),
+                    audio.stats.last_write_id.load(Ordering::Relaxed),
+                    e.raw_os_error(),
+                ));
                 return Err(crate::tr!(
                     bridge_could_not_read_bluetooth_controller,
                     error = crate::i18n_arg!(e)
-                ))
-            }
-        }
-        if last_stats.elapsed() >= Duration::from_millis(250) {
-            if !logged_light_request && audio.stats.light_requests.load(Ordering::Acquire) != 0 {
-                let flags = audio
-                    .stats
-                    .last_light_request
-                    .load(Ordering::Relaxed)
-                    .to_le_bytes();
-                state.log_message(
-                    crate::i18n::MessageId::bridge_lightbar_feedback,
-                    crate::tr!(
-                        bridge_lightbar_feedback,
-                        flags = format!("{:02X}/{:02X}", flags[0], flags[1]),
-                        fade = flags[2],
-                        brightness = flags[3],
-                        rgb = format!("{:02X}{:02X}{:02X}", flags[4], flags[5], flags[6]),
-                        writes = audio.stats.light_writes.load(Ordering::Relaxed)
-                    ),
-                );
-                logged_light_request = true;
-            }
-            if last_hidhide_check.elapsed() >= Duration::from_secs(5) {
-                state.hidhide_healthy.store(
-                    session.hider.as_ref().is_some_and(|h| h.is_active()),
-                    Ordering::Release,
-                );
-                last_hidhide_check = Instant::now();
-            }
-            let blocks = audio.stats.blocks.load(Ordering::Relaxed);
-            let outputs = audio.stats.output_frames.load(Ordering::Relaxed);
-            let callbacks = audio.stats.received_output.load(Ordering::Relaxed);
-            state
-                .output_callbacks
-                .fetch_add(callbacks.saturating_sub(old_callbacks), Ordering::Relaxed);
-            old_callbacks = callbacks;
-            state
-                .audio_blocks
-                .fetch_add(blocks.saturating_sub(old_blocks), Ordering::Relaxed);
-            state
-                .output_frames
-                .fetch_add(outputs.saturating_sub(old_outputs), Ordering::Relaxed);
-            old_blocks = blocks;
-            old_outputs = outputs;
-            #[cfg(all(feature = "hid-drop-experiment", feature = "feedback-timing-trace"))]
-            {
-                let stats = &audio.stats;
-                let expired = stats.expired_reports.load(Ordering::Acquire);
-                if expired != logged_expirations {
-                    state.log(format!(
-                        "[hid-drop-experiment] expired_reports={expired} skipped_pcm_frames={} skipped_haptic_frames={}",
-                        stats.skipped_pcm_frames.load(Ordering::Relaxed),
-                        stats.skipped_haptic_frames.load(Ordering::Relaxed),
-                    ));
-                    logged_expirations = expired;
-                }
-            }
-            #[cfg(all(
-                feature = "idle-feedback-experiment",
-                feature = "feedback-timing-trace"
-            ))]
-            {
-                let stats = &audio.stats;
-                let resumes = stats.idle_data_resumes.load(Ordering::Relaxed);
-                if resumes != logged_idle_resumes {
-                    state.log(format!(
-                        "[idle-feedback-experiment] data_resumes={resumes} silent_reports_elided={}",
-                        stats.idle_reports_elided.load(Ordering::Relaxed),
-                    ));
-                    logged_idle_resumes = resumes;
-                }
-            }
-            #[cfg(all(
-                feature = "paired-feedback-experiment",
-                feature = "feedback-timing-trace"
-            ))]
-            {
-                let stats = &audio.stats;
-                let sweeps = stats.completed_sweeps.load(Ordering::Acquire);
-                if sweeps != logged_sweeps {
-                    state.log(format!(
-                        "[paired-sweep] sweep={sweeps} paired_reports={} microphone_enabled={} device_buffer={}",
-                        stats.last_sweep_pairs.load(Ordering::Relaxed),
-                        cfg.microphone_enabled,
-                        state.paired_device_buffer.load(Ordering::Relaxed),
-                    ));
-                    logged_sweeps = sweeps;
-                }
-            }
-            #[cfg(feature = "feedback-timing-trace")]
-            if let Some(t) = audio
-                .sweep_trace
-                .lock()
-                .ok()
-                .and_then(|mut trace| trace.take())
-            {
-                state.log(format!(
-                    "[feedback-timing-trace] sweep={} attempts={} pairs={} failed={} writes_over_budget={} gaps_over_budget={} max_write_us={} write_report={} write_id=0x{:02X} max_gap_us={} max_gap_late_us={} gap_expected_us={} gap_after_report={}",
-                    t.number, t.attempts, t.paired, t.failed, t.write_over_budget, t.gap_over_budget,
-                    t.max_write_us, t.max_write_report, t.max_write_id, t.max_gap_us, t.max_gap_late_us,
-                    t.max_gap_expected_us, t.max_gap_after_report,
                 ));
-            }
-            last_stats = Instant::now();
-            if diagnostic.elapsed() >= Duration::from_secs(60) {
-                state.log_message(crate::i18n::MessageId::bridge_microphone_audio_flags_header_opus_packets_decoded, crate::tr!(bridge_microphone_audio_flags_header_opus_packets_decoded, flags = crate::i18n_arg!(state.monitor.mic_tagged.load(Ordering::Relaxed)), header = format!("{:02X}", state.monitor.mic_prefix.load(Ordering::Relaxed)), packets = crate::i18n_arg!(state.monitor.mic_packets.load(Ordering::Relaxed)), samples = crate::i18n_arg!(state.monitor.mic_samples.load(Ordering::Relaxed)), frames = crate::i18n_arg!(state.monitor.mic_usb_frames.load(Ordering::Relaxed))));
-                let raw = audio
-                    .stats
-                    .last_output
-                    .load(Ordering::Relaxed)
-                    .to_le_bytes();
-                state.log_message(
-                    crate::i18n::MessageId::bridge_diagnostics_full_input_simple_input_gyro_game,
-                    crate::tr!(
-                        bridge_diagnostics_full_input_simple_input_gyro_game,
-                        full = crate::i18n_arg!(full),
-                        simple = crate::i18n_arg!(simple),
-                        gyro = format!("{:?}", gyro),
-                        callbacks = crate::i18n_arg!(callbacks),
-                        rumble =
-                            crate::i18n_arg!(audio.stats.rumble_updates.load(Ordering::Relaxed)),
-                        haptics =
-                            crate::i18n_arg!(audio.stats.haptics_nonzero.load(Ordering::Relaxed)),
-                        audio = crate::i18n_arg!(audio.stats.pcm_callbacks.load(Ordering::Relaxed)),
-                        flags = format!("{:02X}", raw[0]),
-                        motor_left = crate::i18n_arg!(raw[3]),
-                        motor_right = crate::i18n_arg!(raw[2]),
-                        outputs = crate::i18n_arg!(outputs),
-                        failures = crate::i18n_arg!(audio.stats.write_fail.load(Ordering::Relaxed))
-                    ),
-                );
-                state.log_message(
-                    crate::i18n::MessageId::bridge_audio_batches_max_b_rejected_nonzero_encoding,
-                    crate::tr!(
-                        bridge_audio_batches_max_b_rejected_nonzero_encoding,
-                        bytes = crate::i18n_arg!(audio.stats.pcm_max_bytes.load(Ordering::Relaxed)),
-                        rejected =
-                            crate::i18n_arg!(audio.stats.pcm_rejected.load(Ordering::Relaxed)),
-                        nonzero = crate::i18n_arg!(audio.stats.pcm_nonzero.load(Ordering::Relaxed)),
-                        failures =
-                            crate::i18n_arg!(audio.stats.encode_fail.load(Ordering::Relaxed))
-                    ),
-                );
-                let stats = &audio.stats;
-                state.log_message(
-                    crate::i18n::MessageId::bridge_feedback_metrics,
-                    crate::tr!(
-                        bridge_feedback_metrics,
-                        mmcss = crate::i18n_arg!(stats.mmcss_active.load(Ordering::Relaxed)),
-                        wake = crate::i18n_arg!(stats.wake_max_us.swap(0, Ordering::Relaxed)),
-                        encode = crate::i18n_arg!(stats.encode_max_us.swap(0, Ordering::Relaxed)),
-                        write = crate::i18n_arg!(stats.write_max_us.swap(0, Ordering::Relaxed)),
-                        slow_audio =
-                            crate::i18n_arg!(stats.slow_audio_writes.swap(0, Ordering::Relaxed)),
-                        slow_control =
-                            crate::i18n_arg!(stats.slow_control_writes.swap(0, Ordering::Relaxed)),
-                        pcm_contention =
-                            crate::i18n_arg!(audio.pcm.contention_drops.load(Ordering::Relaxed)),
-                        pcm_overflow =
-                            crate::i18n_arg!(audio.pcm.overflow_drops.load(Ordering::Relaxed)),
-                        haptics_contention = crate::i18n_arg!(audio
-                            .haptics
-                            .contention_drops
-                            .load(Ordering::Relaxed)),
-                        haptics_overflow =
-                            crate::i18n_arg!(audio.haptics.overflow_drops.load(Ordering::Relaxed))
-                    ),
-                );
-                #[cfg(all(feature = "paired-feedback-experiment", feature = "feedback-timing-trace"))]
-                state.log(format!("[paired-feedback-experiment] paired_reports={} output_reports={} media_blocks={}",
-                    stats.paired_reports.load(Ordering::Relaxed), outputs, blocks,
-                ));
-                diagnostic = Instant::now();
             }
         }
     }
@@ -1420,22 +1763,31 @@ mod tests {
             "device disconnected (os error 1167)".into(),
             Some(Duration::from_millis(300)),
             false,
+            false,
         );
         assert!(state.last_error.lock().unwrap().is_none());
-        assert!(state
+        let plain_detail = state
             .connection_issue
             .lock()
             .unwrap()
             .as_ref()
             .unwrap()
-            .detail()
-            .contains("1167"));
+            .detail();
+        assert!(plain_detail.contains("1167"));
+        let hidden_issue = ConnectionIssue {
+            error: "device disconnected (os error 1167)".into(),
+            connected_for: Some(Duration::from_millis(300)),
+            resource_busy: false,
+            hidhide_active: true,
+        };
+        assert_ne!(plain_detail, hidden_issue.detail());
+        assert!(hidden_issue.detail().contains("1167"));
         state.connected.store(true, Ordering::Release);
         assert!(!state.confirm_stable_connection(Duration::from_millis(4999)));
         assert!(state.connection_issue.lock().unwrap().is_some());
         assert!(state.confirm_stable_connection(STABLE_CONNECTION));
         assert!(state.connection_issue.lock().unwrap().is_none());
-        state.session_failed("feature read failed".into(), None, true);
+        state.session_failed("feature read failed".into(), None, true, true);
         assert!(state
             .connection_issue
             .lock()
@@ -1471,11 +1823,13 @@ mod tests {
             .collect();
         for _ in 0..2 {
             on_audio(789, pcm.as_ptr(), pcm.len());
-            on_haptics(789, haptic.as_ptr(), haptic.len());
         }
         assert_eq!(s.stats.pcm_callbacks.load(Ordering::Relaxed), 2);
         assert_eq!(s.stats.haptics_nonzero.load(Ordering::Relaxed), 2);
         assert_eq!(s.pcm.take(0).unwrap()[..4], [1, 2, 3, 4]);
+        for _ in 0..2 {
+            on_haptics(789, haptic.as_ptr(), haptic.len());
+        }
         assert_eq!(s.haptics.take(0).unwrap()[..2], [3, 4]);
         *CALLBACKS.write().unwrap() = None;
     }
