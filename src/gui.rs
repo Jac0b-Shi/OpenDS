@@ -59,6 +59,7 @@ struct Controls {
     tips: nwg::Tooltip,
     logs: nwg::TextBox,
     enable_bluetooth: nwg::CheckBox,
+    disable_bluetooth: nwg::CheckBox,
     check_updates: nwg::CheckBox,
     update_available: nwg::Button,
     battery_threshold: nwg::TextInput,
@@ -116,6 +117,7 @@ struct Controls {
 struct App {
     ui: Controls,
     controller: RefCell<BridgeController>,
+    control: RefCell<Option<crate::control::Server>>,
     config: RefCell<Config>,
     path: PathBuf,
     devices: RefCell<Vec<String>>,
@@ -220,9 +222,18 @@ impl App {
         nwg::init().map_err(|e| e.to_string())?;
         let dpi = unsafe { crate::gui_theme::system_dpi() }.max(96);
         let fonts = theme::Fonts::new(dpi)?;
+        let control = if smoke {
+            None
+        } else {
+            Some(
+                crate::control::Server::new()
+                    .map_err(|e| crate::tr!(main_control_server_failed, error = e.to_string()))?,
+            )
+        };
         let mut a = Self {
             ui: Controls::default(),
             controller: RefCell::new(BridgeController::default()),
+            control: RefCell::new(control),
             config: RefCell::new(cfg.clone()),
             path,
             devices: RefCell::new(vec![]),
@@ -404,6 +415,11 @@ impl App {
                 crate::tr!(gui_enable_bluetooth),
                 cfg.enable_bluetooth
             );
+            cb!(
+                disable_bluetooth,
+                crate::tr!(gui_disable_bluetooth),
+                cfg.disable_bluetooth
+            );
             cb!(check_updates, crate::tr!(check_updates), cfg.check_updates);
             button!(update_available, crate::tr!(update_available));
             input!(battery_threshold, &cfg.battery_threshold.to_string());
@@ -482,7 +498,7 @@ impl App {
                 .build(&mut ui.route)?;
             input!(port, &cfg.port.to_string());
             input!(buffer, &cfg.buffer.to_string());
-            input!(speaker, &cfg.speaker_volume.to_string());
+            input!(speaker, &cfg.speaker_volume_percent.to_string());
             cb!(
                 headphone_override,
                 crate::tr!(gui_override_headphone_volume),
@@ -731,6 +747,7 @@ impl App {
             &self.check_updates.handle,
             &self.update_available.handle,
             &self.enable_bluetooth.handle,
+            &self.disable_bluetooth.handle,
             &self.battery_threshold.handle,
             &self.auto_start.handle,
             &self.start_on_login.handle,
@@ -912,8 +929,9 @@ impl App {
             caption(left, 377, inner / 3, crate::tr!(gui_on_close));
             put(&self.close_action.handle, field, 377, fw, 150);
             put(&self.enable_bluetooth.handle, left, 408, inner, 26);
-            put(&self.desktop_shortcut.handle, left, 448, half, 30);
-            put(&self.menu_shortcut.handle, left + half + 12, 448, half, 30);
+            put(&self.disable_bluetooth.handle, left, 437, inner, 26);
+            put(&self.desktop_shortcut.handle, left, 468, half, 30);
+            put(&self.menu_shortcut.handle, left + half + 12, 468, half, 30);
             group(x, 509, width, 588, crate::tr!(settings_notifications));
             put(
                 &self.check_updates.handle,
@@ -992,7 +1010,7 @@ impl App {
         put(&self.headphone.handle, r + ri - 50, 322, 50, 26);
         caption(r, 359, ri - 55, crate::tr!(gui_headphone_fallback));
         put(&self.fallback.handle, r + ri - 50, 358, 50, 26);
-        caption(r, 396, ri - 55, crate::tr!(gui_speaker_volume_0_255));
+        caption(r, 396, ri - 55, crate::tr!(gui_speaker_volume_percent));
         put(&self.speaker.handle, r + ri - 50, 395, 50, 26);
         caption(r, 433, ri, crate::tr!(gui_microphone_safety_buffer_ms));
         put(&self.mic_buffer.handle, r, 456, ri, 220);
@@ -1727,11 +1745,14 @@ impl App {
             .text()
             .parse()
             .map_err(|_| crate::tr!(gui_buffer_must_be_1_128_blocks))?;
-        c.speaker_volume = self
+        c.speaker_volume_percent = self
             .speaker
             .text()
-            .parse()
-            .map_err(|_| crate::tr!(gui_speaker_volume_must_be_0_255))?;
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|volume| *volume <= Config::MAX_SPEAKER_VOLUME_PERCENT)
+            .ok_or(crate::tr!(gui_speaker_volume_must_be_0_200))?;
         let fallback = self
             .fallback
             .text()
@@ -1763,6 +1784,7 @@ impl App {
             return Err(crate::tr!(gui_buffer_must_be_1_128_blocks).into());
         }
         c.enable_bluetooth = checked(&self.enable_bluetooth);
+        c.disable_bluetooth = checked(&self.disable_bluetooth);
         c.battery_threshold = self
             .battery_threshold
             .text()
@@ -2178,12 +2200,18 @@ impl App {
         self.poll_installation();
         let mut c = self.controller.borrow_mut();
         c.poll();
+        let mut control = self.control.borrow_mut();
+        if control.as_mut().is_some_and(|server| server.poll(&mut c)) {
+            self.exiting.set(true);
+        }
+        let control_pending = control.as_ref().is_some_and(|server| server.has_request());
+        drop(control);
         let s = c.state.clone();
         let idle = c.is_idle();
         drop(c);
         let running = s.running.load(Ordering::Acquire);
         let stopping = s.stop.load(Ordering::Acquire) && running;
-        if self.exiting.get() {
+        if self.exiting.get() || control_pending {
             unsafe {
                 SetTimer(theme::hwnd(&self.window.handle), 0x4f44, 500, None);
             }
@@ -2196,12 +2224,12 @@ impl App {
             self.layout();
         }
         self.start_menu
-            .set_enabled(!preview && !running && !installing);
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.stop_menu.set_enabled(running && !stopping);
         let (native_test, classic_test) = s.feedback_test_options();
         self.native_haptics_test.set_enabled(native_test);
         self.classic_rumble_test.set_enabled(classic_test);
-        if self.exiting.get() && idle {
+        if self.exiting.get() && idle && !control_pending {
             nwg::stop_thread_dispatch();
         }
         let phase = if preview {
@@ -2258,9 +2286,10 @@ impl App {
                 label.set_text(&value);
             }
         }
-        self.start.set_enabled(!preview && !running && !installing);
+        self.start
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.start_menu
-            .set_enabled(!preview && !running && !installing);
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.stop.set_enabled(running && !stopping);
         self.stop_menu.set_enabled(running && !stopping);
         self.restore.set_enabled(!running);
@@ -2324,7 +2353,7 @@ impl App {
                 }
             }
         }
-        if self.exiting.get() && idle {
+        if self.exiting.get() && idle && !control_pending {
             nwg::stop_thread_dispatch();
         }
     }
@@ -2611,6 +2640,7 @@ impl App {
                         &self.auto_start.handle,
                         &self.start_on_login.handle,
                         &self.enable_bluetooth.handle,
+                        &self.disable_bluetooth.handle,
                     ]
                     .contains(&&handle))
         {

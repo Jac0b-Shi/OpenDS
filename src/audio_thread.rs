@@ -157,6 +157,9 @@ impl PcmBuffer {
 
 #[derive(Default)]
 pub struct AudioStats {
+    pub light_requests: AtomicU64,
+    pub last_light_request: AtomicU64,
+    pub light_writes: AtomicU64,
     pub received_output: AtomicU64,
     pub rumble_updates: AtomicU64,
     pub haptics_nonzero: AtomicU64,
@@ -331,10 +334,24 @@ impl AudioSession {
         // The writer only waits for the state copy, never a Bluetooth write.
         // A stop report may arrive only once, so it must survive contention.
         if let Ok(mut s) = self.output.lock() {
-            merge_output(&mut s, &p);
-            if p[1] & 8 != 0 {
+            use crate::output::valid1::{ALLOW_LED_COLOR, RESET_LIGHTS};
+
+            if p[1] & 12 != 0 || p[38] & 3 != 0 {
+                self.stats.last_light_request.store(
+                    u64::from_le_bytes([p[1], p[38], p[41], p[42], p[44], p[45], p[46], 0]),
+                    Ordering::Relaxed,
+                );
+                self.stats.light_requests.fetch_add(1, Ordering::Release);
+            }
+            if p[1] & RESET_LIGHTS != 0 && p[1] & ALLOW_LED_COLOR == 0 {
+                // A reset without replacement RGB extinguishes the lightbar.
+                s[1] |= ALLOW_LED_COLOR;
+                s[44..47].fill(0);
+            }
+            if p[1] & RESET_LIGHTS != 0 || p[38] & 2 != 0 {
                 self.light_reset.store(true, Ordering::Release);
             }
+            merge_output(&mut s, &p);
             self.revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -399,9 +416,13 @@ pub fn audio_state(game: &[u8; 47], cfg: &Config, headset: bool) -> ([u8; 47], u
     } else if game[0] & ALLOW_HEADPHONE_VOLUME == 0 {
         s[4] = cfg.headphone_fallback_volume;
     }
-    if game[0] & (1 << 5) == 0 {
-        s[5] = cfg.speaker_volume;
-    }
+    let speaker_volume = if game[0] & (1 << 5) == 0 {
+        255
+    } else {
+        game[5]
+    };
+    let speaker_percent = u16::from(cfg.speaker_volume_percent.min(100));
+    s[5] = ((u16::from(speaker_volume) * speaker_percent + 50) / 100) as u8;
     let path = match cfg.audio_route {
         1 => 0x30,
         2 => 0,
@@ -428,12 +449,13 @@ fn encode_block(
     block: &[i16],
     route: u8,
 ) -> Option<[u8; OPUS_BYTES]> {
-    encode_observed(encoder, block, route, |_| {})
+    encode_observed(encoder, block, route, 1.0, |_| {})
 }
 fn encode_observed(
     encoder: &mut impl OpusEncoder,
     block: &[i16],
     route: u8,
+    speaker_gain: f32,
     mut observe: impl FnMut(&[i16]),
 ) -> Option<[u8; OPUS_BYTES]> {
     let frames = block.len() / 4;
@@ -442,6 +464,11 @@ fn encode_observed(
     }
     let mut pcm = [0i16; audio::OPUS_FRAMES * 2];
     let step = frames as f32 / audio::OPUS_FRAMES as f32;
+    let gain = if route == audio::route::SPEAKER {
+        speaker_gain
+    } else {
+        1.0
+    };
     let sample = |frame: usize, channel: usize| {
         let pair = &block[frame * 4..frame * 4 + 2];
         if route == audio::route::SPEAKER {
@@ -456,8 +483,9 @@ fn encode_observed(
         let next = (index + 1).min(frames - 1);
         let fraction = position - index as f32;
         for (channel, out) in pair.iter_mut().enumerate() {
-            *out = (sample(index, channel) * (1.0 - fraction) + sample(next, channel) * fraction)
-                as i16;
+            let interpolated =
+                sample(index, channel) * (1.0 - fraction) + sample(next, channel) * fraction;
+            *out = (interpolated * gain) as i16;
         }
     }
     let mut packet = [0; OPUS_BYTES];
@@ -566,6 +594,7 @@ pub fn spawn(
     running: Arc<AtomicBool>,
     cfg: Config,
 ) -> std::io::Result<JoinHandle<()>> {
+    session.light_reset.store(true, Ordering::Release);
     spawn_with_sink(session, physical, running, cfg)
 }
 #[link(name = "avrt")]
@@ -665,6 +694,7 @@ fn spawn_with_sink<S: OutputSink>(
                 stats.encode_fail.fetch_add(1, Ordering::Relaxed);
             }
             let period = OUTPUT_PERIOD;
+            let speaker_gain = f32::from(cfg.speaker_volume_percent.max(100)) / 100.0;
             let mut tick = Instant::now();
             let (mut seq, mut counter) = (1u8, 0u8);
             let (mut primed, mut needs_prime) = (false, true);
@@ -676,7 +706,8 @@ fn spawn_with_sink<S: OutputSink>(
             let mut haptic_block = [0; audio::FRAMES_PER_BLOCK * 2];
             let mut pending_pcm = false;
             let mut pending_haptics = false;
-            let mut light_reset = true; // Claim the physical Bluetooth lightbar once per connection.
+            let mut light_reset = false;
+            let mut last_light = None;
             let mut rumble = audio::RumbleMixer::default();
             let silence = vec![0i16; audio::FRAMES_PER_BLOCK * 4];
             let mut silent_packet = encoder
@@ -719,7 +750,6 @@ fn spawn_with_sink<S: OutputSink>(
                 let native_test = test == FeedbackTest::NativeHaptics as u8;
                 let classic_test = test == FeedbackTest::ClassicRumble as u8;
                 let mut test_finished = false;
-                light_reset |= session.light_reset.swap(false, Ordering::AcqRel);
                 let next_gen = session.generation.load(Ordering::Acquire);
                 if next_gen != generation {
                     #[cfg(feature = "idle-feedback-experiment")]
@@ -744,10 +774,47 @@ fn spawn_with_sink<S: OutputSink>(
                     }
                 }
                 let rev = session.revision.load(Ordering::Acquire);
-                if rev != revision {
+                if rev != revision || session.light_reset.load(Ordering::Relaxed) {
                     if let Ok(s) = session.output.try_lock() {
                         game = *s;
                         revision = rev;
+                        light_reset |= session.light_reset.swap(false, Ordering::AcqRel);
+                    }
+                }
+                let mut light = [0; 47];
+                light[1] = crate::output::valid1::ALLOW_LED_COLOR;
+                light[38] = game[38] & crate::output::valid2::ALLOW_BRIGHTNESS_CHANGE;
+                light[42] = game[42];
+                if game[1] & crate::output::valid1::ALLOW_LED_COLOR != 0 {
+                    light[44..47].copy_from_slice(&game[44..47]);
+                } else {
+                    light[46] = 128;
+                }
+                let wants_light = light_reset || game[1] & 4 != 0 || game[38] & 1 != 0;
+                light_reset |= wants_light && last_light.is_none();
+                if light_reset {
+                    // The Bluetooth setup command fades the current light out. Send it
+                    // separately so the following RGB report can take effect.
+                    let mut setup = [0; 47];
+                    setup[38] = crate::output::valid2::ALLOW_COLOR_FADE_ANIM;
+                    setup[41] = 2;
+                    if write_hid_state(&physical, &setup, seq) {
+                        seq = seq.wrapping_add(1);
+                        light_reset = false;
+                        last_light = None;
+                    } else {
+                        stats.write_fail.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if wants_light && !light_reset && last_light != Some(light) {
+                    if write_hid_state(&physical, &light, seq) {
+                        seq = seq.wrapping_add(1);
+                        last_light = Some(light);
+                        stats.light_writes.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        stats.write_fail.fetch_add(1, Ordering::Relaxed);
+                        // Retry fallback colour even if the game has not sent any RGB.
+                        light_reset = game[1] & 4 == 0 && game[38] & 1 == 0;
                     }
                 }
                 let consume = warmup == 0 || classic_test;
@@ -770,9 +837,9 @@ fn spawn_with_sink<S: OutputSink>(
                     &mut state,
                     session.vibration_v2.load(Ordering::Relaxed),
                 );
-                if light_reset {
-                    state[1] |= 8;
-                }
+                state[1] &= !crate::output::valid1::ALLOW_LED_COLOR;
+                state[38] &= !(crate::output::valid2::ALLOW_COLOR_FADE_ANIM
+                    | crate::output::valid2::ALLOW_BRIGHTNESS_CHANGE);
                 #[cfg(feature = "paired-feedback-experiment")]
                 let mut paired_wire = false;
                 let mut ok = true;
@@ -885,11 +952,12 @@ fn spawn_with_sink<S: OutputSink>(
                             pcm.as_ref().and_then(|p| {
                                 encoder.as_mut().and_then(|e| {
                                     let start = Instant::now();
-                                    let encoded = encode_observed(e, p, route, |samples| {
-                                        if session.monitor.get().is_some_and(|m| m.wants(1)) {
-                                            front.copy_from_slice(samples);
-                                        }
-                                    });
+                                    let encoded =
+                                        encode_observed(e, p, route, speaker_gain, |samples| {
+                                            if session.monitor.get().is_some_and(|m| m.wants(1)) {
+                                                front.copy_from_slice(samples);
+                                            }
+                                        });
                                     stats.encode_max_us.fetch_max(
                                         start.elapsed().as_micros() as u64,
                                         Ordering::Relaxed,
@@ -1142,9 +1210,9 @@ fn spawn_with_sink<S: OutputSink>(
                         &mut adapted,
                         session.vibration_v2.load(Ordering::Relaxed),
                     );
-                    if light_reset {
-                        adapted[1] |= 8;
-                    }
+                    adapted[1] &= !crate::output::valid1::ALLOW_LED_COLOR;
+                    adapted[38] &= !(crate::output::valid2::ALLOW_COLOR_FADE_ANIM
+                        | crate::output::valid2::ALLOW_BRIGHTNESS_CHANGE);
                     ok = write_hid_state(&physical, &adapted, seq);
                     if ok {
                         stats.output_frames.fetch_add(1, Ordering::Relaxed);
@@ -1182,7 +1250,6 @@ fn spawn_with_sink<S: OutputSink>(
                         rumble = audio::RumbleMixer::default();
                         session.feedback_test.store(0, Ordering::Release);
                     }
-                    light_reset = false;
                     failures = 0;
                     seq = seq.wrapping_add(1);
                     counter = counter.wrapping_add(1);
@@ -1206,17 +1273,20 @@ fn spawn_with_sink<S: OutputSink>(
             }
             let mut off = [0u8; 47];
             off[0] = 0x0F;
-            off[1] = 0x04;
-            off[46] = 255; // Restore the idle Bluetooth blue on teardown.
             crate::output::adapt_rumble(&mut off, session.vibration_v2.load(Ordering::Relaxed));
+            let mut blue = [0; 47];
+            blue[1] = crate::output::valid1::ALLOW_LED_COLOR;
+            blue[46] = 128;
             if !primed
                 || silent_packet.is_none()
                 || session.feedback_test.load(Ordering::Acquire)
                     == FeedbackTest::ClassicRumble as u8
             {
-                let _ = write_hid_state(&physical, &off, seq);
-                seq = seq.wrapping_add(1);
+                blue[0] = off[0];
+                blue[38] = off[38];
             }
+            let _ = write_hid_state(&physical, &blue, seq);
+            seq = seq.wrapping_add(1);
             if primed {
                 if let Some(p) = silent_packet {
                     let _ = physical.write(&audio::build_combined_report(
@@ -1263,20 +1333,136 @@ mod tests {
     }
 
     #[test]
-    fn idle_connection_claims_lightbar_before_game_output() {
+    fn speaker_volume_scales_the_hardware_level_and_boosts_only_speaker_pcm() {
+        let mut config = Config {
+            speaker_volume_percent: 50,
+            ..Config::default()
+        };
+        let mut game = [0; 47];
+        game[0] = 1 << 5;
+        game[5] = 120;
+        assert_eq!(audio_state(&game, &config, false).0[5], 60);
+        config.speaker_volume_percent = 0;
+        assert_eq!(audio_state(&game, &config, false).0[5], 0);
+        config.speaker_volume_percent = 175;
+        assert_eq!(audio_state(&game, &config, false).0[5], 120);
+        let block = [30_000, 10_000, 500, 500];
+        for (route, expected) in [
+            (audio::route::SPEAKER, [i16::MAX, i16::MAX]),
+            (audio::route::HEADSET, [30_000, 10_000]),
+        ] {
+            encode_observed(&mut audio::NullEncoder, &block, route, 1.75, |samples| {
+                assert_eq!(samples[..2], expected);
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn lightbar_setup_and_rgb_are_sent_in_separate_reports() {
         let session = AudioSession::new(1);
         let running = Arc::new(AtomicBool::new(true));
         let sink = Arc::new(PulseSink::default());
-        let worker =
-            spawn_with_sink(session, sink.clone(), running.clone(), Config::default()).unwrap();
-        let wrote = wait_for_output(|| !sink.0.lock().unwrap().is_empty());
+        let worker = spawn_with_sink(
+            session.clone(),
+            sink.clone(),
+            running.clone(),
+            Config::default(),
+        )
+        .unwrap();
+        let mut report = [0; 47];
+        report[0] = 1;
+        report[2] = 50;
+        session.update_output(report);
+        assert!(wait_for_output(|| !sink.0.lock().unwrap().is_empty()));
+        assert!(sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|report| report[4] & 8 == 0));
+        report = [0; 47];
+        report[1] = 4;
+        report[44] = 100;
+        session.update_output(report);
+        let wrote = wait_for_output(|| {
+            sink.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|report| report[0] == 0x31 && report[4] & 4 != 0 && report[47] == 100)
+        });
         running.store(false, Ordering::Release);
         worker.join().unwrap();
         let reports = sink.0.lock().unwrap();
         assert!(wrote);
-        assert_eq!(reports[0][0], 0x31);
-        assert_eq!(reports[0][4] & 8, 8);
-        assert_eq!(reports.iter().filter(|r| r[4] & 8 != 0).count(), 1);
+        let setup = reports
+            .iter()
+            .position(|r| r[0] == 0x31 && r[41] & 2 != 0)
+            .unwrap();
+        assert_eq!(reports[setup][44], 2);
+        assert_eq!(reports[setup][4] & 4, 0);
+        let rgb = &reports[setup + 1];
+        assert_eq!(
+            (rgb[0], rgb[4] & 4, rgb[41] & 2, rgb[47]),
+            (0x31, 4, 0, 100)
+        );
+    }
+
+    #[test]
+    fn lightbar_stays_off_after_a_reset_without_rgb_until_game_sets_color() {
+        let session = AudioSession::new(1);
+        let running = Arc::new(AtomicBool::new(true));
+        let sink = Arc::new(PulseSink::default());
+        let worker = spawn_with_sink(
+            session.clone(),
+            sink.clone(),
+            running.clone(),
+            Config::default(),
+        )
+        .unwrap();
+        let wrote_color = |rgb: [u8; 3], count| {
+            wait_for_output(|| {
+                sink.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|report| {
+                        report[0] == 0x31 && report[4] & 4 != 0 && report[47..50] == rgb
+                    })
+                    .count()
+                    >= count
+            })
+        };
+
+        let rgb = [255, 200, 0];
+        let mut color = [0; 47];
+        color[1] = 4;
+        color[44..47].copy_from_slice(&rgb);
+        session.update_output(color);
+        let initially_lit = wrote_color(rgb, 1);
+
+        let mut focus_lost = [0; 47];
+        focus_lost[0] = 0x8d;
+        focus_lost[1] = 0x5b;
+        focus_lost[44..47].copy_from_slice(&[255, 255, 255]); // RGB bytes are invalid in this report.
+        session.update_output(focus_lost);
+        let went_dark = wrote_color([0; 3], 1);
+        let unrelated = [0; 47];
+        session.update_output(unrelated);
+        let stayed_dark = session.output.lock().unwrap()[44..47] == [0; 3];
+
+        session.update_output(color);
+        let relit = wrote_color(rgb, 2);
+        running.store(false, Ordering::Release);
+        worker.join().unwrap();
+        assert!(initially_lit, "initial game color was not sent");
+        assert!(
+            went_dark,
+            "the focus-loss report did not turn off the lightbar"
+        );
+        assert!(stayed_dark, "unrelated output changed the cached color");
+        assert!(relit, "the next game color did not relight the lightbar");
     }
 
     #[test]
@@ -1496,7 +1682,7 @@ mod tests {
                 .zip(channel(1))
                 .flat_map(|(l, r)| [l, r])
                 .collect();
-            encode_observed(&mut audio::NullEncoder, &block, route, |actual| {
+            encode_observed(&mut audio::NullEncoder, &block, route, 1.0, |actual| {
                 assert_eq!(actual, expected)
             })
             .unwrap();
@@ -1918,11 +2104,12 @@ mod tests {
             let mut r = self.reports.lock().unwrap();
             r.push(data.to_vec());
             let n = r.iter().filter(|r| r.first() == Some(&0x36)).count();
-            if n == 10 {
+            if data[0] == 0x36 && n == 10 {
                 let mut p = [0; 47];
                 p[0] = 4;
-                p[1] = 8;
+                p[1] = 12;
                 p[10] = 0x21;
+                p[46] = 255;
                 self.session.update_output(p);
             }
             if n >= 13 {
@@ -1993,10 +2180,12 @@ mod tests {
         let r = sink.reports.lock().unwrap();
         let combined: Vec<_> = r.iter().filter(|r| r[0] == 0x36).collect();
         assert!(combined.len() >= 13);
-        assert_ne!(r[0][4 + 1] & 8, 0); // First audio priming report claims the LED.
+        assert_eq!(r[0][4 + 1] & 8, 0);
         let idle = combined.last().unwrap();
-        assert_ne!(idle[13 + 1] & 4, 0);
-        assert_eq!(&idle[13 + 44..13 + 47], &[0, 0, 255]);
+        assert_eq!(idle[13 + 1] & 4, 0);
+        assert!(r.iter().any(|report| report[0] == 0x31
+            && report[4] & 4 != 0
+            && report[47..50] == [0, 0, 255]));
         assert!(combined[8][78..142]
             .chunks_exact(2)
             .all(|v| v[0] as i8 == 16 && v[1] as i8 == -32));
@@ -2006,8 +2195,13 @@ mod tests {
             0x21,
             "无 PCM 时也必须发送新的扳机状态"
         );
-        assert_eq!(combined[10][14] & 8, 8);
-        assert_eq!(combined[11][14] & 8, 0, "重置灯光只发送一次");
+        assert_eq!(
+            r.iter()
+                .filter(|report| report[0] == 0x31 && report[41] & 2 != 0)
+                .count(),
+            1
+        );
+        assert!(combined.iter().all(|report| report[14] & 8 == 0));
         for r in combined {
             let end = r.len() - 4;
             assert_eq!(
@@ -2167,6 +2361,7 @@ mod bench {
                     &mut encoder,
                     &block,
                     audio::route::SPEAKER,
+                    1.0,
                     |samples| front[..samples.len()].copy_from_slice(samples),
                 ));
             }
@@ -2184,6 +2379,7 @@ mod bench {
                 &mut encoder,
                 &block,
                 audio::route::SPEAKER,
+                1.0,
                 |samples| front[..samples.len()].copy_from_slice(samples),
             ));
             inplace_ns.push(t.elapsed().as_nanos() as u64);

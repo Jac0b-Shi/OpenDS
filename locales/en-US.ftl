@@ -188,6 +188,9 @@ bridge-output-thread-failed-unexpectedly-stopping-the-session = Output thread fa
 bridge-could-not-remove-virtual-device-check-the = Could not remove virtual device. Check the UDE driver.
 bridge-the-selected-bluetooth-dualsense-was-not-found = The selected Bluetooth DualSense was not found. Check its connection and HidHide whitelist.
 bridge-waiting-for-bluetooth-dualsense = Waiting for Bluetooth DualSense…
+bridge-saved-controller-hidden-before-waiting = The selected Bluetooth controller was hidden before connecting.
+bridge-lightbar-feedback = Lightbar feedback: flags { $flags }, fade { $fade }, brightness { $brightness }, RGB { $rgb }, successful Bluetooth lightbar writes { $writes }.
+bridge-could-not-remember-controller = Could not remember the last connected controller: { $error }
 bridge-input-released-waiting-to-reconnect = Input released; waiting to reconnect
 bridge-input-probe-timeout = The Bluetooth device opened but did not provide valid controller input. Hiding and virtual device creation have been deferred. Check the Bluetooth connection and whether another controller application is taking control.
 # Parameters: $seconds
@@ -202,6 +205,7 @@ bridge-could-not-read-feature-0x-retrying = Could not read feature 0x{ $report }
 bridge-could-not-obtain-physical-feature-0x-no = Could not obtain physical feature 0x{ $report }; no incomplete virtual identity was created
 bridge-could-not-start-the-usb-server-check = Could not start the USB server. Check the UDE driver and port availability.
 bridge-could-not-create-virtual-dualsense = Could not create virtual DualSense
+bridge-viiper-does-not-support-edge-profile = This VIIPER build cannot create a native DualSense Edge. Use the DLL included with this release.
 bridge-viiper-does-not-support-the-usb-audio = VIIPER does not support the USB audio identity profile. Use the DLL from this release.
 # Parameters: $firmware, $protocol
 bridge-physical-controller-firmware-audio-protocol = Physical controller: firmware { $firmware }, audio protocol { $protocol }
@@ -343,7 +347,7 @@ gui-physical-controller = Physical controller
 gui-audio-output = Audio output
 gui-override-headphone-volume = Override 3.5 mm volume (0–127)
 gui-headphone-fallback = Headphone volume when unset by game (0–127)
-gui-speaker-volume-0-255 = Speaker volume · 0–255
+gui-speaker-volume-percent = Speaker volume (0–200%)
 gui-haptics-gain-10-20 = Haptics gain · 10–20
 gui-haptics-strength = Native haptics strength
 gui-haptics-original-strength = 100% (original)
@@ -358,7 +362,7 @@ gui-stopping-the-bridge-restores-the-hiding-settings = Stopping the bridge resto
 gui-application-log = Application log
 gui-port-must-be-1-65535 = Port must be 1–65535
 gui-buffer-must-be-1-128-blocks = Buffer must be 1–128 blocks
-gui-speaker-volume-must-be-0-255 = Speaker volume must be 0–255
+gui-speaker-volume-must-be-0-200 = Enter a whole-number speaker volume from 0 to 200%.
 gui-headphone-volume-must-be-0-127 = 3.5 mm headphone volume must be 0–127
 gui-haptics-gain-must-be-10-20 = Haptics gain must be 10–20
 gui-port-buffer-or-haptics-gain-is-out = Port, buffer or haptics gain is out of range
@@ -478,6 +482,10 @@ main-windows-sign-in-startup = Windows sign-in startup: { $state }
 main-enabled = Enabled
 main-disabled = Disabled
 main-opends-opends-gui-settings-and-tray-default = OpenDS
+main-control-usage = Usage: opends stop | opends quit
+main-control-server-failed = Could not open the local OpenDS control endpoint: { $error }
+main-control-request-failed = Could not complete the command on the running instance: { $error }
+main-control-cleanup-failed = The running instance reported a bridge cleanup error. Check the OpenDS log.
     { "  " }opends gui                 Settings and tray (default)
     { "  " }opends bridge [seconds]    Run bridge; omit or use 0 to run continuously, Ctrl+C to stop
     { "  " }opends restore             Recover an unfinished HidHide session
@@ -724,6 +732,7 @@ command-group-colors = Colors and theme palettes
 command-distinguish-strength = Distinguish strength
 
 gui-enable-bluetooth = Turn on Bluetooth when the bridge starts
+gui-disable-bluetooth = Turn off Bluetooth when the bridge ends
 
 gui-battery-threshold = Low battery notification threshold (%; 0 disables)
 
@@ -732,6 +741,7 @@ gui-battery-threshold-error = Enter a battery threshold from 0 to 100.
 gui-battery-low = DualSense battery low
 
 bridge-bluetooth-enable-failed = Could not turn on Bluetooth. Check radio permissions or turn it on manually.
+bridge-bluetooth-disable-failed = Could not turn off Bluetooth. Check radio permissions or turn it off manually.
 
 gui-multimedia-priority = Prioritize audio and haptics
 

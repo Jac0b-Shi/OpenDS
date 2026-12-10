@@ -93,6 +93,7 @@ pub struct Config {
     pub usb_face: u8,
     pub auto_start: bool,
     pub enable_bluetooth: bool,
+    pub disable_bluetooth: bool,
     /// 音频/震动线程的 Windows 多媒体调度优先级，默认开启，更改后重启桥接生效。
     pub multimedia_priority: bool,
     #[cfg(feature = "paired-feedback-experiment")]
@@ -111,7 +112,7 @@ pub struct Config {
     pub microphone_buffer_ms: u16,
     /// 0 自动（优先游戏路由，其次耳机插入状态），1 扬声器，2 耳机。
     pub audio_route: u8,
-    pub speaker_volume: u8,
+    pub speaker_volume_percent: u8,
     /// 开启手动覆盖时使用的耳机音量。
     pub headphone_override_volume: u8,
     pub headphone_volume_override: bool,
@@ -144,6 +145,7 @@ impl Default for Config {
             usb_face: 0,
             auto_start: false,
             enable_bluetooth: false,
+            disable_bluetooth: false,
             multimedia_priority: true,
             #[cfg(feature = "paired-feedback-experiment")]
             paired_device_buffer: Self::DEFAULT_PAIRED_DEVICE_BUFFER,
@@ -160,7 +162,7 @@ impl Default for Config {
             microphone_gain_db: 0,
             microphone_buffer_ms: 128,
             audio_route: 0,
-            speaker_volume: 255,
+            speaker_volume_percent: 100,
             headphone_override_volume: Self::DEFAULT_HEADPHONE_VOLUME,
             headphone_volume_override: false,
             headphone_fallback_volume: Self::DEFAULT_HEADPHONE_VOLUME,
@@ -176,6 +178,7 @@ impl Default for Config {
 
 impl Config {
     const FORMAT_VERSION: u32 = 2;
+    pub const MAX_SPEAKER_VOLUME_PERCENT: u8 = 200;
     pub const DEFAULT_HEADPHONE_VOLUME: u8 = 63;
     pub const MAX_HEADPHONE_VOLUME: u8 = 127;
 
@@ -184,6 +187,9 @@ impl Config {
 
     /// 将配置值限制在支持的范围内。
     pub fn clamp(&mut self) {
+        self.speaker_volume_percent = self
+            .speaker_volume_percent
+            .min(Self::MAX_SPEAKER_VOLUME_PERCENT);
         #[cfg(feature = "paired-feedback-experiment")]
         if !(16..=128).contains(&self.paired_device_buffer) || self.paired_device_buffer % 8 != 0 {
             self.paired_device_buffer = Self::DEFAULT_PAIRED_DEVICE_BUFFER;
@@ -257,6 +263,8 @@ impl Config {
         let mut section_ok = true;
         let mut version = 1u32;
         let mut legacy_volume = None;
+        let mut legacy_speaker_volume = None;
+        let mut speaker_percent_seen = false;
         let mut manual_seen = false;
         let mut override_seen = false;
         let mut fallback_seen = false;
@@ -323,6 +331,7 @@ impl Config {
                 #[cfg(feature = "paired-feedback-experiment")]
                 "paired_device_buffer" => number!(paired_device_buffer),
                 "enable_bluetooth" => boolean!(enable_bluetooth),
+                "disable_bluetooth" => boolean!(disable_bluetooth),
                 "check_updates" => boolean!(check_updates),
                 "battery_threshold" => number!(battery_threshold),
                 "auto_start" => boolean!(auto_start),
@@ -343,7 +352,19 @@ impl Config {
                 "microphone_gain_db" => number!(microphone_gain_db),
                 "microphone_buffer_ms" => number!(microphone_buffer_ms),
                 "audio_route" => number!(audio_route),
-                "speaker_volume" => number!(speaker_volume),
+                "speaker_volume" => {
+                    legacy_speaker_volume = Some(value.parse::<u8>().map_err(|_| {
+                        crate::tr!(
+                            config_invalid_configuration,
+                            key = key.trim(),
+                            value = value
+                        )
+                    })?);
+                }
+                "speaker_volume_percent" => {
+                    number!(speaker_volume_percent);
+                    speaker_percent_seen = true;
+                }
                 "config_version" => {
                     version = value
                         .parse()
@@ -404,6 +425,9 @@ impl Config {
                 _ => {}
             }
         }
+        if let Some(volume) = legacy_speaker_volume.filter(|_| !speaker_percent_seen) {
+            cfg.speaker_volume_percent = ((u16::from(volume) * 100 + 127) / 255) as u8;
+        }
         // Before 0.4.3 headphone_volume was the fallback when a game supplied no volume.
         if version == 1 {
             if let Some(volume) = legacy_volume {
@@ -453,6 +477,7 @@ impl Config {
             usb_face,
             multimedia_priority,
             enable_bluetooth,
+            disable_bluetooth,
             check_updates,
             battery_threshold,
             auto_start,
@@ -467,7 +492,7 @@ impl Config {
             microphone_gain_db,
             microphone_buffer_ms,
             audio_route,
-            speaker_volume,
+            speaker_volume_percent,
             headphone_override_volume,
             headphone_volume_override,
             headphone_fallback_volume,
@@ -698,6 +723,21 @@ mod tests {
         assert_eq!(
             loaded.headphone_override_volume,
             Config::MAX_HEADPHONE_VOLUME
+        );
+    }
+
+    #[test]
+    fn speaker_percentage_migrates_raw_values_and_prefers_new_setting() {
+        let legacy = Config::parse("speaker_volume=128").unwrap();
+        assert_eq!(legacy.speaker_volume_percent, 50);
+        assert!(!legacy.disable_bluetooth);
+        let current = Config::parse("speaker_volume_percent=175\nspeaker_volume=0").unwrap();
+        assert_eq!(current.speaker_volume_percent, 175);
+        assert_eq!(
+            Config::parse("speaker_volume_percent=255")
+                .unwrap()
+                .speaker_volume_percent,
+            200
         );
     }
 

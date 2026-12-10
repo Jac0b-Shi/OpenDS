@@ -138,6 +138,7 @@ struct Api {
     create_bus: FnCreateBus,
     remove_bus: FnRemoveBus,
     create_device: FnCreateDevice,
+    create_edge_device: Option<FnCreateDevice>,
     remove_device: FnRemoveDevice,
     set_raw_report: FnSetRawReport,
     set_feature_report: Option<FnSetRawReport>,
@@ -211,6 +212,8 @@ unsafe fn load_api() -> Option<Api> {
         create_bus: sym!("CreateUSBBus"),
         remove_bus: sym!("RemoveUSBBus"),
         create_device: sym!("CreateDualSenseDevice"),
+        create_edge_device: resolve(module, "CreateDualSenseEdgeDevice")
+            .map(|p| std::mem::transmute(p)),
         remove_device: sym!("RemoveDualSenseDevice"),
         set_raw_report: sym!("SetDualSenseRawInputReport"),
         set_feature_report: resolve(module, "SetDualSenseFeatureReport")
@@ -246,6 +249,10 @@ pub fn is_available() -> bool {
 
 pub fn supports_microphone() -> bool {
     api().is_some_and(|a| a.set_mic.is_some())
+}
+
+pub fn supports_edge() -> bool {
+    api().is_some_and(|a| a.create_edge_device.is_some())
 }
 
 /// 一个已启动的 USB 服务器实例。
@@ -307,6 +314,11 @@ impl Viiper {
         serial: Option<&str>,
         mac: Option<&str>,
     ) -> Option<Device> {
+        let create = if pid == PID_DUALSENSE_EDGE {
+            self.api.create_edge_device?
+        } else {
+            self.api.create_device
+        };
         let serial = serial.and_then(|s| std::ffi::CString::new(s).ok());
         let mac = mac.and_then(|s| std::ffi::CString::new(s).ok());
         let mut meta = MetaState {
@@ -320,7 +332,7 @@ impl Viiper {
         };
         let mut dev: usize = 0;
         let ok = unsafe {
-            (self.api.create_device)(
+            create(
                 self.server,
                 &mut dev,
                 self.bus,
@@ -498,6 +510,67 @@ impl Drop for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    #[test]
+    fn native_and_compatible_controllers_export_their_own_hid_output_sizes() {
+        for (pid, output_count) in [(PID_DUALSENSE, 47), (PID_DUALSENSE_EDGE, 63)] {
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = reservation.local_addr().unwrap();
+            drop(reservation);
+            let server = Viiper::start(&address.to_string()).expect("start loopback USB/IP server");
+            let _device = server
+                .create_dualsense(VID_SONY, pid, false)
+                .expect("create virtual controller without attaching a Windows USB device");
+
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut import = [0; 40];
+            import[..4].copy_from_slice(&[0x01, 0x11, 0x80, 0x03]);
+            let bus_id = format!("{}-1", server.bus_id());
+            import[8..8 + bus_id.len()].copy_from_slice(bus_id.as_bytes());
+            stream.write_all(&import).unwrap();
+            let mut exported = [0; 320];
+            stream.read_exact(&mut exported).unwrap();
+            assert_eq!(exported[..8], [0x01, 0x11, 0, 3, 0, 0, 0, 0]);
+            assert_eq!(
+                u16::from_be_bytes(exported[310..312].try_into().unwrap()),
+                pid
+            );
+
+            let mut request = [0; 48];
+            request[3] = 1; // USB/IP CMD_SUBMIT
+            request[7] = 1; // Sequence number
+            let bus = u32::from_be_bytes(exported[296..300].try_into().unwrap());
+            let device = u32::from_be_bytes(exported[300..304].try_into().unwrap());
+            request[8..12].copy_from_slice(&((bus << 16) | device).to_be_bytes());
+            request[15] = 1; // USB/IP IN
+            request[24..28].copy_from_slice(&512u32.to_be_bytes());
+            request[32..36].copy_from_slice(&u32::MAX.to_be_bytes());
+            request[40..].copy_from_slice(&[0x81, 6, 0, 0x22, 3, 0, 0, 2]);
+            stream.write_all(&request).unwrap();
+            let mut reply = [0; 48];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(reply[..8], [0, 0, 0, 3, 0, 0, 0, 1]);
+            assert_eq!(reply[20..24], [0; 4]);
+            let length = u32::from_be_bytes(reply[24..28].try_into().unwrap()) as usize;
+            assert!((1..=512).contains(&length));
+            let mut descriptor = vec![0; length];
+            stream.read_exact(&mut descriptor).unwrap();
+            assert!(
+                descriptor
+                    .windows(7)
+                    .any(|item| item == [0x85, 2, 0x09, 0x23, 0x95, output_count, 0x91]),
+                "USB product {pid:04X} must advertise {output_count} output payload bytes"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "需配套 libVIIPER.dll；由 opends doctor 检测"]

@@ -347,24 +347,24 @@ extern "C" fn on_reset(handle: usize) {
     });
 }
 
-struct Session {
+struct Session<'a> {
     device: viiper::Device,
     // server 必须比 device 活得更久，按字段声明顺序析构。
     _server: viiper::Viiper,
-    hider: Option<hidhide::Hider>,
+    hider: &'a mut Option<hidhide::Hider>,
     output_running: Arc<AtomicBool>,
     output: Option<JoinHandle<()>>,
     state: Arc<BridgeState>,
     ude_port: Option<u32>,
     usbip_exe: std::path::PathBuf,
 }
-impl Drop for Session {
+impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.state.monitor.battery.disconnect();
         // During OS shutdown, release hiding before potentially slow DLL/driver
         // teardown. Normal disconnects retain the usual virtual-then-physical order.
         if crate::shutdown::ending() {
-            self.restore_hiding();
+            restore_hiding(self.hider, &self.state);
         }
         let _ = self.device.send_raw_report(&report::neutral_usb_report());
         if !self.device.clear_callbacks() {
@@ -395,18 +395,15 @@ impl Drop for Session {
                 crate::tr!(bridge_could_not_remove_virtual_device_check_the).into(),
             );
         }
-        self.restore_hiding();
     }
 }
-impl Session {
-    fn restore_hiding(&mut self) {
-        if let Some(mut h) = self.hider.take() {
-            if let Err(e) = h.restore() {
-                self.state.error(e);
-            }
+fn restore_hiding(hider: &mut Option<hidhide::Hider>, state: &BridgeState) {
+    if let Some(mut guard) = hider.take() {
+        if let Err(e) = guard.restore() {
+            state.error(e);
         }
-        self.state.hidhide_healthy.store(false, Ordering::Release);
     }
+    state.hidhide_healthy.store(false, Ordering::Release);
 }
 
 fn expired(start: Instant, limit: Option<Duration>, state: &BridgeState) -> bool {
@@ -501,36 +498,36 @@ impl InitialGuide {
     }
 }
 
-fn enable_bluetooth(state: &BridgeState, started: Instant, limit: Option<Duration>) -> bool {
+fn set_bluetooth(enabled: bool, cancelled: impl Fn() -> bool) -> bool {
     use std::os::windows::{ffi::OsStringExt, process::CommandExt};
     use winapi::um::sysinfoapi::GetSystemDirectoryW;
 
     let mut directory = vec![0u16; 32768];
     let written =
         unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
-    if written == 0 || written >= directory.len() || expired(started, limit, state) {
+    if written == 0 || written >= directory.len() || cancelled() {
         return false;
     }
     let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..written]));
     let powershell = system.join(r"WindowsPowerShell\v1.0");
+    let radio_state = if enabled { "On" } else { "Off" };
+    let command = format!(
+        "& {{\n{}\n}} -DesiredState {radio_state}",
+        include_str!("bluetooth_radio.ps1")
+    );
     let Ok(mut child) = std::process::Command::new(powershell.join("powershell.exe"))
         .env("PSModulePath", powershell.join("Modules"))
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            include_str!("enable_bluetooth.ps1"),
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
         .creation_flags(0x08000000)
         .spawn()
     else {
         return false;
     };
     let start = Instant::now();
-    while !expired(started, limit, state) && start.elapsed() < Duration::from_secs(10) {
+    while !cancelled() && start.elapsed() < Duration::from_secs(10) {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
-            Ok(None) => wait_retry(started, limit, state, Duration::from_millis(50)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(_) => break,
         }
     }
@@ -540,8 +537,56 @@ fn enable_bluetooth(state: &BridgeState, started: Instant, limit: Option<Duratio
 }
 fn run(cfg: Config, state: &Arc<BridgeState>, limit: Option<Duration>) -> Result<(), String> {
     let started = Instant::now();
+    let mut hider = None;
+    let cache = Config::path().with_extension("last-controller");
+    let mut hidden_path = if cfg.device_path.is_empty() {
+        std::fs::read_to_string(&cache).unwrap_or_default()
+    } else {
+        cfg.device_path.clone()
+    };
+    if cfg.hide_device && !hidden_path.is_empty() && !expired(started, limit, state) {
+        hidhide::recover_if_needed()?;
+        // The saved interface path identifies the device even while it is offline.
+        if let Some(id) = hidhide::interface_path_to_instance_id(&hidden_path) {
+            hider = Some(hidhide::Hider::engage(&[id])?);
+            state.hidhide_healthy.store(true, Ordering::Release);
+            state.log_message(
+                crate::i18n::MessageId::bridge_saved_controller_hidden_before_waiting,
+                crate::tr!(bridge_saved_controller_hidden_before_waiting),
+            );
+        }
+    }
+    let result = run_connections(
+        &cfg,
+        state,
+        started,
+        limit,
+        &mut hider,
+        &mut hidden_path,
+        &cache,
+    );
+    restore_hiding(&mut hider, state);
+    if cfg.disable_bluetooth
+        && !crate::shutdown::ending()
+        && !set_bluetooth(false, crate::shutdown::ending)
+        && !crate::shutdown::ending()
+    {
+        state.error(crate::tr!(bridge_bluetooth_disable_failed).into());
+    }
+    result
+}
+
+fn run_connections(
+    cfg: &Config,
+    state: &Arc<BridgeState>,
+    started: Instant,
+    limit: Option<Duration>,
+    hider: &mut Option<hidhide::Hider>,
+    hidden_path: &mut String,
+    cache: &std::path::Path,
+) -> Result<(), String> {
     if cfg.enable_bluetooth
-        && !enable_bluetooth(state, started, limit)
+        && !set_bluetooth(true, || expired(started, limit, state))
         && !expired(started, limit, state)
     {
         state.log(crate::tr!(bridge_bluetooth_enable_failed));
@@ -550,8 +595,17 @@ fn run(cfg: Config, state: &Arc<BridgeState>, limit: Option<Duration>) -> Result
     let mut backoff = RetryBackoff::default();
     while !expired(started, limit, state) {
         // 上一次恢复失败时绝不覆盖原日志继续隐藏。
-        hidhide::recover_if_needed()?;
-        let physical = HidDevice::enum_paths()
+        if hider.is_none() {
+            hidhide::recover_if_needed()?;
+        }
+        let mut paths = HidDevice::enum_paths();
+        if let Some(index) = paths
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(hidden_path))
+        {
+            paths.swap(0, index);
+        }
+        let physical = paths
             .into_iter()
             .filter(|p| cfg.device_path.is_empty() || p.eq_ignore_ascii_case(&cfg.device_path))
             .filter_map(|p| HidDevice::open(&p))
@@ -576,14 +630,28 @@ fn run(cfg: Config, state: &Arc<BridgeState>, limit: Option<Duration>) -> Result
             break;
         }
         waiting = false;
+        if cfg.hide_device && (hider.is_none() || !physical.path.eq_ignore_ascii_case(hidden_path))
+        {
+            if let Some(mut old) = hider.take() {
+                old.restore()?;
+            }
+            let id = hidhide::interface_path_to_instance_id(&physical.path).ok_or(crate::tr!(
+                bridge_could_not_identify_the_physical_device_instance
+            ))?;
+            *hider = Some(hidhide::Hider::engage(&[id])?);
+            hidden_path.clone_from(&physical.path);
+            state.hidhide_healthy.store(true, Ordering::Release);
+        }
         let mut progress = SessionProgress::default();
         let result = run_session(
-            &cfg,
+            cfg,
             Arc::new(physical),
             state,
             started,
             limit,
             &mut progress,
+            hider,
+            cache,
         );
         state.connected.store(false, Ordering::Release);
         state.monitor.connection(false);
@@ -632,6 +700,8 @@ fn run_session(
     started: Instant,
     limit: Option<Duration>,
     progress: &mut SessionProgress,
+    hider: &mut Option<hidhide::Hider>,
+    cache: &std::path::Path,
 ) -> Result<(), String> {
     if probe_input(
         || physical.read_result(20),
@@ -728,6 +798,9 @@ fn run_session(
         expired(started, limit, state)
     })?;
     let pid = if physical.product_id == viiper::PID_DUALSENSE_EDGE && !cfg.edge_as_ds {
+        if !viiper::supports_edge() {
+            return Err(crate::tr!(bridge_viiper_does_not_support_edge_profile).into());
+        }
         viiper::PID_DUALSENSE_EDGE
     } else {
         viiper::PID_DUALSENSE
@@ -775,7 +848,7 @@ fn run_session(
     let mut session = Session {
         device,
         _server: server,
-        hider: None,
+        hider,
         output_running: Arc::new(AtomicBool::new(true)),
         output: None,
         state: state.clone(),
@@ -797,13 +870,6 @@ fn run_session(
         crate::i18n::MessageId::bridge_bluetooth_crc_verified_calibration_pairing_and_firmware,
         crate::tr!(bridge_bluetooth_crc_verified_calibration_pairing_and_firmware),
     );
-    if cfg.hide_device {
-        let id = hidhide::interface_path_to_instance_id(&physical.path).ok_or(crate::tr!(
-            bridge_could_not_identify_the_physical_device_instance
-        ))?;
-        session.hider = Some(hidhide::Hider::engage(&[id])?);
-        state.hidhide_healthy.store(true, Ordering::Release);
-    }
     if expired(started, limit, state) {
         return Ok(());
     }
@@ -851,6 +917,14 @@ fn run_session(
     progress.connected_for = Some(Duration::ZERO);
     let mut stable = false;
     state.connected.store(true, Ordering::Release);
+    if std::fs::read_to_string(cache).as_deref().ok() != Some(physical.path.as_str()) {
+        if let Err(error) = crate::persistence::atomic_write(cache, physical.path.as_bytes()) {
+            state.log(crate::tr!(
+                bridge_could_not_remember_controller,
+                error = error.to_string()
+            ));
+        }
+    }
     state.monitor.reset();
     state.monitor.connection(true);
     state.monitor.battery.connect();
@@ -860,6 +934,7 @@ fn run_session(
     );
     let mut last_valid = Instant::now();
     let mut last_stats = Instant::now();
+    let mut logged_light_request = false;
     #[cfg(all(feature = "hid-drop-experiment", feature = "feedback-timing-trace"))]
     let mut logged_expirations = 0;
     #[cfg(all(
@@ -1031,6 +1106,25 @@ fn run_session(
             }
         }
         if last_stats.elapsed() >= Duration::from_millis(250) {
+            if !logged_light_request && audio.stats.light_requests.load(Ordering::Acquire) != 0 {
+                let flags = audio
+                    .stats
+                    .last_light_request
+                    .load(Ordering::Relaxed)
+                    .to_le_bytes();
+                state.log_message(
+                    crate::i18n::MessageId::bridge_lightbar_feedback,
+                    crate::tr!(
+                        bridge_lightbar_feedback,
+                        flags = format!("{:02X}/{:02X}", flags[0], flags[1]),
+                        fade = flags[2],
+                        brightness = flags[3],
+                        rgb = format!("{:02X}{:02X}{:02X}", flags[4], flags[5], flags[6]),
+                        writes = audio.stats.light_writes.load(Ordering::Relaxed)
+                    ),
+                );
+                logged_light_request = true;
+            }
             if last_hidhide_check.elapsed() >= Duration::from_secs(5) {
                 state.hidhide_healthy.store(
                     session.hider.as_ref().is_some_and(|h| h.is_active()),

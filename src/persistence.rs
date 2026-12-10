@@ -116,10 +116,14 @@ mod tests {
         c.buffer = 2;
         c.microphone_enabled = true;
         c.audio_route = 2;
+        c.speaker_volume_percent = 150;
+        c.disable_bluetooth = true;
         c.device_path = "\\\\?\\hid#手柄".into();
         c.save(&p).unwrap();
         let v = crate::config::Config::load(&p).unwrap();
         assert!(v.microphone_enabled);
+        assert_eq!(v.speaker_volume_percent, 150);
+        assert!(v.disable_bluetooth);
         assert_eq!(
             (v.buffer, v.audio_route, v.device_path),
             (2, 2, c.device_path.clone())

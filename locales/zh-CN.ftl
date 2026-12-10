@@ -188,6 +188,9 @@ bridge-output-thread-failed-unexpectedly-stopping-the-session = 输出线程异�
 bridge-could-not-remove-virtual-device-check-the = 移除虚拟设备失败；请检查 UDE 驱动状态
 bridge-the-selected-bluetooth-dualsense-was-not-found = 未找到指定的蓝牙 DualSense；请检查连接和 HidHide 白名单。
 bridge-waiting-for-bluetooth-dualsense = 等待蓝牙 DualSense 连接…
+bridge-saved-controller-hidden-before-waiting = 已提前隐藏选定的蓝牙手柄。
+bridge-lightbar-feedback = 灯带反馈：标志 { $flags }，渐变 { $fade }，亮度 { $brightness }，RGB { $rgb }，蓝牙灯带写入成功 { $writes } 次。
+bridge-could-not-remember-controller = 无法保存最近连接的手柄：{ $error }
 bridge-input-released-waiting-to-reconnect = 已释放输入，等待重新连接
 bridge-input-probe-timeout = 蓝牙设备可打开，但未收到有效按键输入；暂不隐藏或创建虚拟手柄。请确认蓝牙连接，并检查其他手柄软件是否正在接管。
 # Parameters: $seconds
@@ -202,6 +205,7 @@ bridge-could-not-read-feature-0x-retrying = 读取特性 0x{ $report } 失败：
 bridge-could-not-obtain-physical-feature-0x-no = 无法取得真实特性 0x{ $report }；未创建不完整的虚拟身份
 bridge-could-not-start-the-usb-server-check = USB 服务启动失败，请检查 UDE 驱动和端口占用
 bridge-could-not-create-virtual-dualsense = 创建虚拟 DualSense 失败
+bridge-viiper-does-not-support-edge-profile = 当前 VIIPER 无法创建原生 DualSense Edge，请使用发布包附带的 DLL。
 bridge-viiper-does-not-support-the-usb-audio = 配套 VIIPER 缺少真机 USB 描述符配置，请使用当前发布包中的 DLL
 # Parameters: $firmware, $protocol
 bridge-physical-controller-firmware-audio-protocol = 真实手柄固件特性={ $firmware }，震动协议={ $protocol }
@@ -343,7 +347,7 @@ gui-physical-controller = 物理手柄
 gui-audio-output = 声音输出
 gui-override-headphone-volume = 手动覆盖 3.5 mm 耳机音量（0–127）
 gui-headphone-fallback = 游戏未指定时的耳机音量（0–127）
-gui-speaker-volume-0-255 = 扬声器音量  ·  0–255
+gui-speaker-volume-percent = 扬声器音量（0–200%）
 gui-haptics-gain-10-20 = 触觉增益  ·  10–20
 gui-haptics-strength = 原生触觉强度
 gui-haptics-original-strength = 100%（原强度）
@@ -358,7 +362,7 @@ gui-stopping-the-bridge-restores-the-hiding-settings = 退出桥接会恢复由 
 gui-application-log = 运行日志
 gui-port-must-be-1-65535 = 端口必须为 1–65535
 gui-buffer-must-be-1-128-blocks = 缓冲块必须为 1–128
-gui-speaker-volume-must-be-0-255 = 扬声器音量必须为 0–255
+gui-speaker-volume-must-be-0-200 = 扬声器音量必须为 0–200% 的整数
 gui-headphone-volume-must-be-0-127 = 3.5 mm 耳机音量必须为 0–127
 gui-haptics-gain-must-be-10-20 = 触觉增益必须为 10–20
 gui-port-buffer-or-haptics-gain-is-out = 端口、缓冲块或触觉增益超出范围
@@ -478,6 +482,10 @@ main-windows-sign-in-startup = Windows 登录自启：{ $state }
 main-enabled = 开启
 main-disabled = 关闭
 main-opends-opends-gui-settings-and-tray-default = OpenDS
+main-control-usage = 用法：opends stop 或 opends quit
+main-control-server-failed = 无法打开 OpenDS 本地控制接口：{ $error }
+main-control-request-failed = 运行中的 OpenDS 未能完成命令：{ $error }
+main-control-cleanup-failed = 运行中的 OpenDS 报告了桥接清理错误，请查看日志。
     { "  " }opends gui                 设置与托盘（默认）
     { "  " }opends bridge [秒数]        前台桥接；省略或 0 表示持续运行，Ctrl+C 停止
     { "  " }opends restore             恢复未完成的 HidHide 会话
@@ -723,6 +731,7 @@ command-group-colors = 颜色与主题配色
 command-distinguish-strength = 区分力度
 
 gui-enable-bluetooth = 桥接启动时开启蓝牙
+gui-disable-bluetooth = 桥接结束时关闭蓝牙
 
 gui-battery-threshold = 低电量通知阈值（%，0 表示关闭）
 
@@ -731,6 +740,7 @@ gui-battery-threshold-error = 请输入 0 到 100 之间的电量阈值。
 gui-battery-low = DualSense 电量不足
 
 bridge-bluetooth-enable-failed = 无法开启蓝牙，请检查无线电权限或手动开启。
+bridge-bluetooth-disable-failed = 无法关闭蓝牙，请检查无线电权限或手动关闭。
 
 gui-multimedia-priority = 提高音频与震动线程优先级
 
