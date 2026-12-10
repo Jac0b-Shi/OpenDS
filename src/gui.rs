@@ -78,6 +78,7 @@ struct Controls {
     buffer: nwg::TextInput,
     port: nwg::TextInput,
     speaker: nwg::TextInput,
+    speaker_override: nwg::CheckBox,
     headphone: nwg::TextInput,
     fallback: nwg::TextInput,
     multimedia_priority: nwg::CheckBox,
@@ -506,6 +507,12 @@ impl App {
             input!(buffer, &cfg.buffer.to_string());
             input!(speaker, &cfg.speaker_volume_percent.to_string());
             cb!(
+                speaker_override,
+                crate::tr!(gui_override_game_speaker_volume),
+                cfg.override_game_speaker_volume
+            );
+            ui.speaker_override.set_enabled(cfg.audio_route == 1);
+            cb!(
                 headphone_override,
                 crate::tr!(gui_override_headphone_volume),
                 cfg.headphone_volume_override
@@ -776,6 +783,7 @@ impl App {
             &self.buffer.handle,
             &self.port.handle,
             &self.speaker.handle,
+            &self.speaker_override.handle,
             &self.headphone.handle,
             &self.fallback.handle,
             &self.multimedia_priority.handle,
@@ -1007,7 +1015,7 @@ impl App {
             crate::tr!(gui_speaker_haptics_buffer_blocks),
         );
         put(&self.buffer.handle, l + li - 48, 466, 48, 24);
-        group(right, 100, rw, 494, crate::tr!(settings_audio_microphone));
+        group(right, 100, rw, 513, crate::tr!(settings_audio_microphone));
         put(&self.audio.handle, r, 143, ri, 26);
         put(&self.microphone.handle, r, 175, ri - 102, 26);
         put(&self.audio_test.handle, r + ri - 100, 174, 100, 28);
@@ -1027,9 +1035,10 @@ impl App {
         put(&self.fallback.handle, r + ri - 50, 358, 50, 26);
         caption(r, 396, ri - 55, crate::tr!(gui_speaker_volume_percent));
         put(&self.speaker.handle, r + ri - 50, 395, 50, 26);
-        caption(r, 433, ri, crate::tr!(gui_microphone_safety_buffer_ms));
-        put(&self.mic_buffer.handle, r, 456, ri, 220);
-        group(x, 510, width, 588, crate::tr!(settings_feedback_tests));
+        put(&self.speaker_override.handle, r, 421, ri, 26);
+        caption(r, 452, ri, crate::tr!(gui_microphone_safety_buffer_ms));
+        put(&self.mic_buffer.handle, r, 475, ri, 220);
+        group(x, 521, width, 588, crate::tr!(settings_feedback_tests));
         let half = (width - 44) / 2;
         put(&self.native_haptics_test.handle, l, 552, half, 28);
         put(
@@ -1895,6 +1904,7 @@ impl App {
         c.microphone_gain_db = self.mic_gain.pos().min(50) as u8;
         c.microphone_buffer_ms = selected_mic_buffer(&self.mic_buffer, &self.mic_buffers);
         c.audio_route = self.route.selection().unwrap_or(0) as u8;
+        c.override_game_speaker_volume = checked(&self.speaker_override);
         c.device_path = self
             .device
             .selection()
@@ -2698,6 +2708,10 @@ impl App {
             }
             return;
         }
+        if event == E::OnComboxBoxSelection && handle == self.route {
+            self.speaker_override
+                .set_enabled(self.route.selection() == Some(1));
+        }
         if matches!(self.page.get(), 2 | 5)
             && (event == E::OnTextInput
                 && [
@@ -2724,6 +2738,7 @@ impl App {
                         &self.audio.handle,
                         &self.microphone.handle,
                         &self.haptics.handle,
+                        &self.speaker_override.handle,
                         &self.headphone_override.handle,
                         &self.auto_start.handle,
                         &self.start_on_login.handle,

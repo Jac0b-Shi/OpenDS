@@ -4,7 +4,7 @@ use crate::{
     config::Config,
     hid::HidDevice,
     opus::LibOpusEncoder,
-    output::valid0::ALLOW_HEADPHONE_VOLUME,
+    output::valid0::{ALLOW_HEADPHONE_VOLUME, ALLOW_SPEAKER_VOLUME},
 };
 use std::{
     collections::VecDeque,
@@ -570,7 +570,9 @@ pub fn audio_state(game: &[u8; 47], cfg: &Config, headset: bool) -> ([u8; 47], u
     } else if game[0] & ALLOW_HEADPHONE_VOLUME == 0 {
         s[4] = cfg.headphone_fallback_volume;
     }
-    let speaker_volume = if game[0] & (1 << 5) == 0 || (cfg.audio_route == 1 && game[5] == 0) {
+    let speaker_volume = if game[0] & ALLOW_SPEAKER_VOLUME == 0
+        || (cfg.audio_route == 1 && cfg.override_game_speaker_volume)
+    {
         255
     } else {
         game[5]
@@ -2717,33 +2719,36 @@ mod tests {
         assert_eq!(audio_state(&[0; 47], &c, true).1, audio::route::SPEAKER);
     }
     #[test]
-    fn forced_speaker_route_unmutes_zero_game_volume_while_auto_preserves_mute() {
+    fn speaker_volume_override_applies_only_to_forced_speaker_route() {
         let mut game = [0; 47];
-        game[0] = 0xF7; // ALLOW_SPEAKER_VOLUME + ALLOW_AUDIO_CONTROL, with speaker_volume=0 & route=0
+        game[0] = ALLOW_SPEAKER_VOLUME;
         let mut cfg = Config {
-            speaker_volume_percent: 100,
-            audio_route: 0,
+            audio_route: 1,
+            speaker_volume_percent: 50,
             ..Config::default()
         };
-        let (auto_state, auto_route) = audio_state(&game, &cfg, false);
-        assert_eq!(auto_state[5], 0);
-        assert_eq!(auto_route, audio::route::HEADSET);
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
+        game[5] = 120;
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 60);
 
-        cfg.audio_route = 1;
-        let (forced_state, forced_route) = audio_state(&game, &cfg, false);
-        assert_eq!(forced_state[5], 255);
-        assert_eq!(forced_route, audio::route::SPEAKER);
-
-        // User speaker_volume_percent still scales or mutes the forced speaker fallback.
-        cfg.speaker_volume_percent = 50;
-        assert_eq!(audio_state(&game, &cfg, false).0[5], 128);
+        cfg.override_game_speaker_volume = true;
+        for game_volume in [120, 1, 0] {
+            game[5] = game_volume;
+            let (state, route) = audio_state(&game, &cfg, false);
+            assert_eq!(state[5], 128);
+            assert_eq!(route, audio::route::SPEAKER);
+        }
         cfg.speaker_volume_percent = 0;
         assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
 
-        // Nonzero game speaker volume is still respected even when speaker route is forced.
-        cfg.speaker_volume_percent = 100;
-        game[5] = 120;
-        assert_eq!(audio_state(&game, &cfg, false).0[5], 120);
+        cfg.speaker_volume_percent = 50;
+        for route in [0, 2] {
+            cfg.audio_route = route;
+            assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
+            game[5] = 120;
+            assert_eq!(audio_state(&game, &cfg, false).0[5], 60);
+            game[5] = 0;
+        }
     }
     #[test]
     fn manual_headphone_volume_overrides_only_the_game_headphone_field() {

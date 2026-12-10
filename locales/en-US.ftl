@@ -355,6 +355,7 @@ gui-physical-controller = Physical controller
 gui-audio-output = Audio output
 gui-override-headphone-volume = Override 3.5 mm volume (0–127)
 gui-headphone-fallback = Headphone volume when unset by game (0–127)
+gui-override-game-speaker-volume = Override in-game speaker volume
 gui-speaker-volume-percent = Speaker volume (0–200%)
 gui-haptics-gain-10-20 = Haptics gain · 10–20
 gui-haptics-strength = Native haptics strength

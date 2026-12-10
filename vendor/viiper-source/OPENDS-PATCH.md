@@ -92,11 +92,11 @@ The build record excludes this notes file from the source fingerprint to
 avoid a circular dependency on the DLL hash recorded here.
 
 <!-- BUILD-INFO:BEGIN -->
-DLL SHA-256: `5fd9e8b39c7175b0736b024779efd80e0d35e5f27a541ad609a08996cd0c9da4`
+DLL SHA-256: `033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef`
 
-Source SHA-256 (rules in build-info.json): `385afe89899c8098cb208473391e4f4d84051dabc01efe05da6107fd46c9d0a9`
+Source SHA-256 (rules in build-info.json): `54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d`
 
-Toolchain: go version go1.27.3 windows/amd64; gcc.exe (Rev7, Built by MSYS2 project) 16.2.0.
+Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 
 Independent forced rebuild matched: True.
 <!-- BUILD-INFO:END -->

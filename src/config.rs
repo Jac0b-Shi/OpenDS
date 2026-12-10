@@ -113,6 +113,7 @@ pub struct Config {
     /// 0 自动（优先游戏路由，其次耳机插入状态），1 扬声器，2 耳机。
     pub audio_route: u8,
     pub speaker_volume_percent: u8,
+    pub override_game_speaker_volume: bool,
     /// 开启手动覆盖时使用的耳机音量。
     pub headphone_override_volume: u8,
     pub headphone_volume_override: bool,
@@ -163,6 +164,7 @@ impl Default for Config {
             microphone_buffer_ms: 128,
             audio_route: 0,
             speaker_volume_percent: 100,
+            override_game_speaker_volume: false,
             headphone_override_volume: Self::DEFAULT_HEADPHONE_VOLUME,
             headphone_volume_override: false,
             headphone_fallback_volume: Self::DEFAULT_HEADPHONE_VOLUME,
@@ -361,6 +363,7 @@ impl Config {
                         )
                     })?);
                 }
+                "override_game_speaker_volume" => boolean!(override_game_speaker_volume),
                 "speaker_volume_percent" => {
                     number!(speaker_volume_percent);
                     speaker_percent_seen = true;
@@ -493,6 +496,7 @@ impl Config {
             microphone_buffer_ms,
             audio_route,
             speaker_volume_percent,
+            override_game_speaker_volume,
             headphone_override_volume,
             headphone_volume_override,
             headphone_fallback_volume,

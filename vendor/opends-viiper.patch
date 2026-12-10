@@ -1,6 +1,6 @@
 diff --git b/OPENDS-PATCH.md b/OPENDS-PATCH.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..fafe7618cea7bf2ab4a22ef1990c71008a900ecd
+index 0000000000000000000000000000000000000000..15087070a8c1689b839d5769730c3472f36be8b4
 --- /dev/null
 +++ b/OPENDS-PATCH.md
 @@ -0,0 +1,102 @@
@@ -98,11 +98,11 @@ index 0000000000000000000000000000000000000000..fafe7618cea7bf2ab4a22ef1990c7100
 +avoid a circular dependency on the DLL hash recorded here.
 +
 +<!-- BUILD-INFO:BEGIN -->
-+DLL SHA-256: `5fd9e8b39c7175b0736b024779efd80e0d35e5f27a541ad609a08996cd0c9da4`
++DLL SHA-256: `033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef`
 +
-+Source SHA-256 (rules in build-info.json): `385afe89899c8098cb208473391e4f4d84051dabc01efe05da6107fd46c9d0a9`
++Source SHA-256 (rules in build-info.json): `54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d`
 +
-+Toolchain: go version go1.27.3 windows/amd64; gcc.exe (Rev7, Built by MSYS2 project) 16.2.0.
++Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 +
 +Independent forced rebuild matched: True.
 +<!-- BUILD-INFO:END -->
@@ -1183,7 +1183,7 @@ index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441
 +	assert.Equal(t, 10*time.Millisecond, d3.Sub(s3))
 +}
 diff --git a/internal/server/usb/server.go b/internal/server/usb/server.go
-index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb81c6efb52 100644
+index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d201d1c04d2 100644
 --- a/internal/server/usb/server.go
 +++ b/internal/server/usb/server.go
 @@ -604,19 +604,26 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
@@ -1380,7 +1380,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  					if isClientDisconnect(err) {
  						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
  					} else {
-@@ -861,41 +926,132 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -861,41 +926,138 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			continue
  		}
  
@@ -1515,11 +1515,17 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
 +						outEp := uint32(epDesc.BEndpointAddress & 0x7f)
 +						if st, ok := isocOutStreams[outEp]; ok {
 +							st.cancel()
-+							if st.deliverTail != nil {
-+								<-st.deliverTail
-+							}
-+							if st.completeTail != nil {
-+								<-st.completeTail
++							// Completion also fences PCM delivery. A stalled client
++							// must not hold the read loop in this wait indefinitely.
++							timer := time.NewTimer(250 * time.Millisecond)
++							select {
++							case <-st.completeTail:
++								timer.Stop()
++							case <-connCtx.Done():
++								timer.Stop()
++								return connCtx.Err()
++							case <-timer.C:
++								return fmt.Errorf("SET_INTERFACE: waiting for isochronous OUT endpoint %d: %w", outEp, context.DeadlineExceeded)
 +							}
 +							delete(isocOutStreams, outEp)
 +						}
@@ -1532,7 +1538,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  		}
  
  		// EP0 and non-isochronous OUT transfers never block and are handled in order.
-@@ -907,17 +1063,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -907,17 +1069,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			isoActual = uint32(len(outPayload))
  			respData = nil
  		}
@@ -1556,7 +1562,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  	out := make([]byte, len(tmpl))
  	copy(out, tmpl)
  	remaining := actualTotal
-@@ -925,12 +1082,15 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
+@@ -925,12 +1088,15 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
  		o := i * isoDescSize
  		reqLen := binary.BigEndian.Uint32(out[o+4 : o+8])
  		actual := reqLen
@@ -1574,7 +1580,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  	}
  	return out
  }
-@@ -990,27 +1150,64 @@ type isocPacer struct {
+@@ -990,27 +1156,64 @@ type isocPacer struct {
  	last time.Time
  }
  
@@ -1633,14 +1639,14 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  	p.mu.Unlock()
 +	return due
 +}
- 
--	wait := time.Until(start.Add(d))
++
 +// reserve claims the next nPackets USB frame slots in submission order and
 +// returns the wall-clock deadline when those frames complete.
 +func (p *isocPacer) reserve(nPackets uint32) time.Time {
 +	return p.reserveAt(time.Now(), nPackets)
 +}
-+
+ 
+-	wait := time.Until(start.Add(d))
 +func waitUntil(ctx context.Context, due time.Time) bool {
 +	if due.IsZero() {
 +		return true
@@ -1649,7 +1655,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  	if wait <= 0 {
  		return true
  	}
-@@ -1024,6 +1221,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
+@@ -1024,6 +1227,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
  	}
  }
  
@@ -1662,7 +1668,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  // isClientDisconnect tests whether an error represents a normal client
  // disconnect (EOF, ECONNRESET, broken pipe, or the Windows WSAECONNRESET
  // translated error). We treat those as normal client disconnects and log
-@@ -1032,7 +1235,7 @@ func isClientDisconnect(err error) bool {
+@@ -1032,7 +1241,7 @@ func isClientDisconnect(err error) bool {
  	if err == nil {
  		return false
  	}
@@ -1671,7 +1677,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  		return true
  	}
  	var opErr *net.OpError
-@@ -1045,7 +1248,7 @@ func isClientDisconnect(err error) bool {
+@@ -1045,7 +1254,7 @@ func isClientDisconnect(err error) bool {
  		}
  	}
  	e := strings.ToLower(err.Error())
@@ -1680,6 +1686,89 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..f54cd276ce17bfdde58a2f08f45acdb8
  		return true
  	}
  	return false
+diff --git b/internal/server/usb/stream_test.go b/internal/server/usb/stream_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..02c9f5d58f6aff01e0acb6cc728d0aa66ba9c655
+--- /dev/null
++++ b/internal/server/usb/stream_test.go
+@@ -0,0 +1,77 @@
++package usb
++
++import (
++	"context"
++	"encoding/binary"
++	"log/slog"
++	"net"
++	"testing"
++	"time"
++
++	usbdesc "github.com/DualSenseClient/VIIPER/usb"
++	"github.com/DualSenseClient/VIIPER/usbip"
++	"github.com/DualSenseClient/VIIPER/virtualbus"
++	"github.com/stretchr/testify/require"
++)
++
++type isocOutTestDevice struct {
++	descriptor usbdesc.Descriptor
++}
++
++func (d *isocOutTestDevice) GetDeviceSpecificArgs() map[string]any { return nil }
++
++func (d *isocOutTestDevice) GetDescriptor() *usbdesc.Descriptor { return &d.descriptor }
++
++func (d *isocOutTestDevice) HandleTransfer(context.Context, uint32, uint32, []byte) []byte {
++	return nil
++}
++
++func TestSetInterfaceExitsWhenClientStopsReading(t *testing.T) {
++	server := New(ServerConfig{}, slog.Default(), nil)
++	bus := virtualbus.New(1)
++	t.Cleanup(func() { _ = bus.Close() })
++	require.NoError(t, server.AddBus(bus))
++	dev := &isocOutTestDevice{descriptor: usbdesc.Descriptor{
++		Interfaces: []usbdesc.InterfaceConfig{{
++			Descriptor: usbdesc.InterfaceDescriptor{BInterfaceNumber: 1, BAlternateSetting: 1},
++			Endpoints: []usbdesc.EndpointDescriptor{
++				{BEndpointAddress: 1, BMAttributes: 0x01},
++			},
++		}},
++	}}
++	_, err := bus.Add(dev)
++	require.NoError(t, err)
++
++	serverConn, client := net.Pipe()
++	t.Cleanup(func() { _ = serverConn.Close() })
++	t.Cleanup(func() { _ = client.Close() })
++	done := make(chan error, 1)
++	go func() { done <- server.handleUrbStream(serverConn, dev) }()
++	require.NoError(t, client.SetWriteDeadline(time.Now().Add(time.Second)))
++
++	// Queue an isochronous OUT URB, then reset its interface. net.Pipe
++	// blocks every reply because this client deliberately never reads.
++	iso := make([]byte, urbHdrSize+8+isoDescSize)
++	binary.BigEndian.PutUint32(iso, usbip.CmdSubmitCode)
++	binary.BigEndian.PutUint32(iso[urbHdrOffsetSeqnum:], 1)
++	binary.BigEndian.PutUint32(iso[urbHdrOffsetEp:], 1)
++	binary.BigEndian.PutUint32(iso[urbHdrOffsetLength:], 8)
++	binary.BigEndian.PutUint32(iso[urbHdrOffsetPackets:], 1)
++	binary.BigEndian.PutUint32(iso[urbHdrSize+8+4:], 8)
++	_, err = client.Write(iso)
++	require.NoError(t, err)
++
++	var reset [urbHdrSize]byte
++	binary.BigEndian.PutUint32(reset[:], usbip.CmdSubmitCode)
++	binary.BigEndian.PutUint32(reset[urbHdrOffsetSeqnum:], 2)
++	copy(reset[urbHdrOffsetSetup:], []byte{0x01, 0x0b, 0, 0, 1, 0, 0, 0})
++	_, err = client.Write(reset[:])
++	require.NoError(t, err)
++
++	select {
++	case err := <-done:
++		require.ErrorContains(t, err, "waiting for isochronous OUT")
++	case <-time.After(time.Second):
++		t.Fatal("SET_INTERFACE waited indefinitely for a reply the client never read")
++	}
++}
 diff --git a/lib/viiper/dualsense.go b/lib/viiper/dualsense.go
 index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d97010f89876a 100644
 --- a/lib/viiper/dualsense.go
@@ -1690,18 +1779,6 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  
 -// dsAudioUnsubs tracks lib speaker-stream subscriptions per device handle
 -// so re-registering replaces the old pumps and removal stops them.
--var (
--	dsAudioUnsubs   = map[deviceHandle]func(){}
--	dsAudioUnsubsMu sync.Mutex
--)
--
--func clearDSAudioSub(h deviceHandle) {
--	dsAudioUnsubsMu.Lock()
--	defer dsAudioUnsubsMu.Unlock()
--	if unsub, ok := dsAudioUnsubs[h]; ok {
--		unsub()
--		delete(dsAudioUnsubs, h)
--	}
 +// dsSpeakerSub multiplexes PCM and stream-reset events for one device handle
 +// through a single SubscribeSpeaker() channel and goroutine so on_reset and
 +// on_audio always execute in strict USB submission order.
@@ -1711,17 +1788,22 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
 +	resetCb C.DSSpeakerResetCallback
 +	unsub   func()
 +	done    chan struct{}
- }
- 
--func trackDSAudioSub(h deviceHandle, unsub func()) {
--	dsAudioUnsubsMu.Lock()
--	defer dsAudioUnsubsMu.Unlock()
--	dsAudioUnsubs[h] = unsub
-+var (
++}
++
+ var (
+-	dsAudioUnsubs   = map[deviceHandle]func(){}
+-	dsAudioUnsubsMu sync.Mutex
 +	dsSpeakerSubs   = map[deviceHandle]*dsSpeakerSub{}
 +	dsSpeakerSubsMu sync.Mutex
-+)
-+
+ )
+ 
+-func clearDSAudioSub(h deviceHandle) {
+-	dsAudioUnsubsMu.Lock()
+-	defer dsAudioUnsubsMu.Unlock()
+-	if unsub, ok := dsAudioUnsubs[h]; ok {
+-		unsub()
+-		delete(dsAudioUnsubs, h)
+-	}
 +func updateDSSpeakerSub(handle C.DSDeviceHandle, dsDevice *dualsense.DualSense, setAudio bool, audioCb C.DSAudioCallback, setReset bool, resetCb C.DSSpeakerResetCallback) {
 +	h := deviceHandle(handle)
 +	dsSpeakerSubsMu.Lock()
@@ -1784,8 +1866,12 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
 +		return
 +	}
 +	dsSpeakerSubsMu.Unlock()
-+}
-+
+ }
+ 
+-func trackDSAudioSub(h deviceHandle, unsub func()) {
+-	dsAudioUnsubsMu.Lock()
+-	defer dsAudioUnsubsMu.Unlock()
+-	dsAudioUnsubs[h] = unsub
 +func clearDSSpeakerSub(h deviceHandle) {
 +	dsSpeakerSubsMu.Lock()
 +	sub, ok := dsSpeakerSubs[h]

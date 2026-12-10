@@ -1040,11 +1040,17 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 						outEp := uint32(epDesc.BEndpointAddress & 0x7f)
 						if st, ok := isocOutStreams[outEp]; ok {
 							st.cancel()
-							if st.deliverTail != nil {
-								<-st.deliverTail
-							}
-							if st.completeTail != nil {
-								<-st.completeTail
+							// Completion also fences PCM delivery. A stalled client
+							// must not hold the read loop in this wait indefinitely.
+							timer := time.NewTimer(250 * time.Millisecond)
+							select {
+							case <-st.completeTail:
+								timer.Stop()
+							case <-connCtx.Done():
+								timer.Stop()
+								return connCtx.Err()
+							case <-timer.C:
+								return fmt.Errorf("SET_INTERFACE: waiting for isochronous OUT endpoint %d: %w", outEp, context.DeadlineExceeded)
 							}
 							delete(isocOutStreams, outEp)
 						}
