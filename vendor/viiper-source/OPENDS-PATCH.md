@@ -46,6 +46,15 @@ publication wakeup, and a simultaneous GET_REPORT. Standard upstream and
 Edge profiles retain their prior scheduling. The host-facing USB server may
 still return its cached frame after the endpoint interval expires.
 
+Isochronous OUT transfers now reserve their USB frame window `[start, due)` in
+submission order, deliver PCM to the device at `start` (removing the full
+URB-duration delay on speaker and haptics audio while keeping pipelined URBs
+paced to the USB frame clock without queue bursts), and pace `RET_SUBMIT`
+completions to `due` in submission order. Unlinked future URBs are dropped
+before delivery. Client disconnect cancels pending URBs before the connection
+closes. Changing the microphone alternate setting flushes microphone PCM. Only
+a speaker alternate-setting change resets speaker and haptics subscribers.
+
 ## Auditable patch
 
 `vendor/opends-viiper.patch` applies to the upstream commit above. From an
@@ -83,9 +92,9 @@ The build record excludes this notes file from the source fingerprint to
 avoid a circular dependency on the DLL hash recorded here.
 
 <!-- BUILD-INFO:BEGIN -->
-DLL SHA-256: `4ed67ddf8a09d7c26cd8d8cda3161622130eacb76b672e5edff2eaa4b1a421e4`
+DLL SHA-256: `033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef`
 
-Source SHA-256 (rules in build-info.json): `64e6b3854b57c15712189a295e2dec7f02e8182fd61d9a898c053839987533c4`
+Source SHA-256 (rules in build-info.json): `54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d`
 
 Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 

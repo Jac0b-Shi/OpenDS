@@ -604,19 +604,26 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 	}
 
 	stopUnblockRead := context.AfterFunc(ctx, func() {
-		_ = conn.SetReadDeadline(time.Now())
+		_ = conn.SetDeadline(time.Now())
 	})
 	defer stopUnblockRead()
+
+	var workers sync.WaitGroup
+	defer func() {
+		// Bound in-flight writes and the final batch flush on a stalled peer.
+		_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+		workers.Wait()
+	}()
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 
 	var writeMu sync.Mutex
 	var retOut bytes.Buffer
 	retOut.Grow(retSubmitHeaderSize)
-	writeRet := func(seq, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
-		writeMu.Lock()
-		defer writeMu.Unlock()
+	writeRetLocked := func(seq uint32, status int32, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
 		ret := usbip.RetSubmit{
 			Basic:           usbip.HeaderBasic{Command: usbip.RetSubmitCode, Seqnum: seq, Devid: 0, Dir: 0, Ep: 0},
-			Status:          0,
+			Status:          status,
 			ActualLength:    actualLen,
 			StartFrame:      0,
 			NumberOfPackets: nPkts,
@@ -646,25 +653,53 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		}
 		return nil
 	}
+	writeRet := func(seq, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeRetLocked(seq, 0, actualLen, respData, flush, nPkts, isoReq, isoActualTotal, packetActuals)
+	}
 
+	type pendingUrb struct {
+		cancel    context.CancelFunc
+		deliverMu sync.Mutex
+		unlinked  bool
+	}
 	var pendingMu sync.Mutex
-	pending := map[uint32]context.CancelFunc{}
-	defer func() {
+	pending := map[uint32]*pendingUrb{}
+
+	type isocOutStream struct {
+		ctx          context.Context
+		cancel       context.CancelFunc
+		deliverTail  <-chan struct{}
+		completeTail <-chan struct{}
+	}
+	// The read loop owns these maps. Multi-packet IN URBs must consume contiguous
+	// audio in submission order, and paced OUT deliveries and completions must
+	// finish in submission order.
+	isocInTail := make(map[uint32]<-chan struct{})
+	isocOutStreams := make(map[uint32]*isocOutStream)
+
+	// completePendingRet atomically claims pending[seq] and emits RET_SUBMIT
+	// under writeMu so CMD_UNLINK can never emit a racing RET_UNLINK(0) ahead
+	// of RET_SUBMIT or double-reply for the same sequence number.
+	completePendingRet := func(seq uint32, status int32, actualLen uint32, respData []byte, flush bool, nPkts uint32, isoReq []byte, isoActualTotal uint32, packetActuals []uint32) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		pendingMu.Lock()
-		for _, cancel := range pending {
-			cancel()
-		}
+		_, stillPending := pending[seq]
+		delete(pending, seq)
 		pendingMu.Unlock()
-	}()
+		if !stillPending || connCtx.Err() != nil {
+			return nil
+		}
+		return writeRetLocked(seq, status, actualLen, respData, flush, nPkts, isoReq, isoActualTotal, packetActuals)
+	}
 
 	var respMu sync.Mutex
 	lastInResp := map[uint32][]byte{}
 
 	// One frame clock per isochronous endpoint, shared by concurrent URBs.
 	var isocPacers sync.Map // uint32 (ep) -> *isocPacer
-	// The read loop owns this map. Multi-packet IN URBs must consume contiguous
-	// audio in submission order, not interleave their packets across goroutines.
-	isocInTail := make(map[uint32]<-chan struct{})
 
 	var outPayloadScratch []byte
 
@@ -718,8 +753,12 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		if cmd == usbip.CmdUnlinkCode {
 			unlinkSeq := binary.BigEndian.Uint32(hdr[urbHdrOffsetUnlink : urbHdrOffsetUnlink+4])
 			s.logger.Debug("USBIP_CMD_UNLINK", "seq", seq, "unlink", unlinkSeq)
+			// Hold writeMu across claim + delivery fence + RET_UNLINK write so
+			// RET_UNLINK(0) can never overtake RET_SUBMIT on the wire and a
+			// cancelled OUT URB cannot deliver PCM after RET_UNLINK is sent.
+			writeMu.Lock()
 			pendingMu.Lock()
-			cancel, found := pending[unlinkSeq]
+			entry, found := pending[unlinkSeq]
 			if found {
 				delete(pending, unlinkSeq)
 			}
@@ -728,11 +767,13 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 			// status 0 means it already completed normally.
 			status := int32(0)
 			if found {
-				cancel()
+				entry.cancel()
+				entry.deliverMu.Lock()
+				entry.unlinked = true
+				entry.deliverMu.Unlock()
 				status = errConnReset
 			}
 			ret := usbip.RetUnlink{Basic: usbip.HeaderBasic{Command: usbip.RetUnlinkCode, Seqnum: seq, Devid: 0, Dir: 0, Ep: 0}, Status: status}
-			writeMu.Lock()
 			_ = ret.Write(writer)
 			if bw != nil {
 				_ = bw.Flush()
@@ -783,9 +824,9 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		isoc := isIsochronousEndpoint(dev.GetDescriptor(), ep, dir)
 
 		if dir == usbip.DirIn && ep != 0 {
-			urbCtx, urbCancel := context.WithCancel(ctx)
+			urbCtx, urbCancel := context.WithCancel(connCtx)
 			pendingMu.Lock()
-			pending[seq] = urbCancel
+			pending[seq] = &pendingUrb{cancel: urbCancel}
 			pendingMu.Unlock()
 			interval := endpointInterval(dev.GetDescriptor(), ep)
 			var pacer *isocPacer
@@ -799,7 +840,9 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 				isocInTail[ep] = completed
 			}
 
+			workers.Add(1)
 			go func(seq, ep, dir uint32, nPkts uint32, isoReq []byte) {
+				defer workers.Done()
 				defer urbCancel()
 				if completed != nil {
 					defer close(completed)
@@ -872,11 +915,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 					}
 				}
 
-				pendingMu.Lock()
-				delete(pending, seq)
-				pendingMu.Unlock()
-
-				if err := writeRet(seq, uint32(len(respData)), respData, true, nPkts, isoReq, uint32(len(respData)), packetActuals); err != nil {
+				if err := completePendingRet(seq, 0, uint32(len(respData)), respData, true, nPkts, isoReq, uint32(len(respData)), packetActuals); err != nil {
 					if isClientDisconnect(err) {
 						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
 					} else {
@@ -887,41 +926,138 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 			continue
 		}
 
-		// Isochronous OUT is paced to the USB frame clock like isochronous IN:
-		// the host must not be able to flush a whole audio buffer at CPU speed.
-		// The completion is deferred so the read loop keeps accepting
-		// pipelined URBs; the device sees each payload when its frame arrives.
+		// Isochronous OUT reserves its USB frame window [start, due) in submission
+		// order, delivers PCM to the device at the slot start (removing a full
+		// URB-duration delay without bursting pipelined URBs into the feeder), and
+		// paces RET_SUBMIT completions to the slot end in submission order.
 		if isoc && dir == usbip.DirOut && ep != 0 && nPkts > 0 {
 			p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
 			pacer := p.(*isocPacer)
-			// The payload aliases the reusable read scratch buffer, so the
-			// deferred completion needs its own copy.
+			stream, ok := isocOutStreams[ep]
+			if !ok {
+				stCtx, stCancel := context.WithCancel(connCtx)
+				stream = &isocOutStream{ctx: stCtx, cancel: stCancel}
+				isocOutStreams[ep] = stream
+			}
+			// The payload aliases the reusable read scratch buffer, so copy it
+			// before returning to the read loop.
 			payloadCopy := append([]byte(nil), outPayload...)
-			urbCtx, urbCancel := context.WithCancel(ctx)
+			xferLen := uint32(len(payloadCopy))
+			start, due := pacer.reserveWindow(nPkts)
+			prevDeliver := stream.deliverTail
+			delivered := make(chan struct{})
+			stream.deliverTail = delivered
+			previous := stream.completeTail
+			completed := make(chan struct{})
+			stream.completeTail = completed
+			streamCtx := stream.ctx
+			urbCtx, urbCancel := context.WithCancel(streamCtx)
+			entry := &pendingUrb{cancel: urbCancel}
 			pendingMu.Lock()
-			pending[seq] = urbCancel
+			pending[seq] = entry
 			pendingMu.Unlock()
-			go func(seq uint32, outPayload []byte, nPkts uint32, isoReq []byte) {
+			workers.Add(1)
+			go func(seq, ep, dir, xferLen, nPkts uint32, payloadCopy, isoReq []byte, start, due time.Time, streamCtx context.Context, entry *pendingUrb, prevDeliver <-chan struct{}, delivered chan struct{}, previous <-chan struct{}, completed chan struct{}) {
+				defer workers.Done()
+				defer close(completed)
 				defer urbCancel()
-				if !pacer.wait(urbCtx, nPkts) {
+				deliveredClosed := false
+				closeDelivered := func() {
+					if !deliveredClosed {
+						deliveredClosed = true
+						close(delivered)
+					}
+				}
+				defer closeDelivered()
+
+				pacedStart := waitUntil(urbCtx, start)
+				// Even a cancelled URB must wait for its predecessor's delivery
+				// before releasing its successor so PCM never arrives out of order.
+				if prevDeliver != nil {
+					<-prevDeliver
+				}
+				if pacedStart && urbCtx.Err() == nil {
+					entry.deliverMu.Lock()
+					if !entry.unlinked && urbCtx.Err() == nil {
+						_ = s.processSubmit(urbCtx, dev, ep, dir, nil, payloadCopy)
+					}
+					entry.deliverMu.Unlock()
+				}
+				closeDelivered()
+
+				paced := waitUntil(urbCtx, due)
+				// Even a cancelled URB must wait for its predecessor before
+				// releasing its successor so RET_SUBMIT completions stay ordered.
+				if previous != nil {
+					<-previous
+				}
+				if connCtx.Err() != nil {
+					pendingMu.Lock()
+					delete(pending, seq)
+					pendingMu.Unlock()
 					return
 				}
-				if urbCtx.Err() != nil {
+				if paced && urbCtx.Err() == nil {
+					if err := completePendingRet(seq, 0, xferLen, nil, true, nPkts, isoReq, xferLen, nil); err != nil {
+						if isClientDisconnect(err) {
+							s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
+						} else {
+							s.logger.Error("write async RET_SUBMIT", "seq", seq, "error", err)
+						}
+					}
 					return
 				}
-				_ = s.processSubmit(urbCtx, dev, ep, dir, nil, outPayload)
+				if streamCtx.Err() != nil {
+					// Aborted by SET_INTERFACE while still pending (not unlinked):
+					// retire the URB cleanly with -ECONNRESET before the reset replies.
+					if err := completePendingRet(seq, errConnReset, 0, nil, true, nPkts, isoReq, 0, nil); err != nil {
+						if isClientDisconnect(err) {
+							s.logger.Debug("URB abort completion after disconnect", "seq", seq, "error", err)
+						} else {
+							s.logger.Error("write aborted RET_SUBMIT", "seq", seq, "error", err)
+						}
+					}
+					return
+				}
 				pendingMu.Lock()
 				delete(pending, seq)
 				pendingMu.Unlock()
-				if err := writeRet(seq, uint32(len(outPayload)), nil, true, nPkts, isoReq, uint32(len(outPayload)), nil); err != nil {
-					if isClientDisconnect(err) {
-						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
-					} else {
-						s.logger.Error("write async RET_SUBMIT", "seq", seq, "error", err)
+			}(seq, ep, dir, xferLen, nPkts, payloadCopy, isoReq, start, due, streamCtx, entry, prevDeliver, delivered, previous, completed)
+			continue
+		}
+
+		// Fence and reset per-endpoint isochronous OUT workers on SET_INTERFACE
+		// before forwarding the control transfer so old PCM can never land after
+		// the reset and un-unlinked URBs retire cleanly with -ECONNRESET.
+		if ep == 0 && len(setup) == 8 && setup[0] == 0x01 && setup[1] == 0x0b {
+			ifaceNum := setup[4]
+			for _, iface := range dev.GetDescriptor().Interfaces {
+				if iface.Descriptor.BInterfaceNumber != ifaceNum {
+					continue
+				}
+				for _, epDesc := range iface.Endpoints {
+					if epDesc.BMAttributes&0x03 == 0x01 && epDesc.BEndpointAddress&0x80 == 0 {
+						outEp := uint32(epDesc.BEndpointAddress & 0x7f)
+						if st, ok := isocOutStreams[outEp]; ok {
+							st.cancel()
+							// Completion also fences PCM delivery. A stalled client
+							// must not hold the read loop in this wait indefinitely.
+							timer := time.NewTimer(250 * time.Millisecond)
+							select {
+							case <-st.completeTail:
+								timer.Stop()
+							case <-connCtx.Done():
+								timer.Stop()
+								return connCtx.Err()
+							case <-timer.C:
+								return fmt.Errorf("SET_INTERFACE: waiting for isochronous OUT endpoint %d: %w", outEp, context.DeadlineExceeded)
+							}
+							delete(isocOutStreams, outEp)
+						}
+						isocPacers.Delete(outEp)
 					}
 				}
-			}(seq, payloadCopy, nPkts, isoReq)
-			continue
+			}
 		}
 
 		// EP0 and non-isochronous OUT transfers never block and are handled in order.
@@ -1020,27 +1156,64 @@ type isocPacer struct {
 	last time.Time
 }
 
-// wait blocks until nPackets USB frames have elapsed since the previous
-// reservation, or until ctx is cancelled. Returns false when cancelled.
-func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
+// reserveWindowAt claims nPackets USB frame slots relative to now, returning
+// the slot start (when payload delivery begins) and the wall-clock deadline
+// when those frames complete. When the host fell behind the previous slot end,
+// anchoring start to now keeps consecutive late arrivals spaced by d instead
+// of bursting two payloads back-to-back.
+func (p *isocPacer) reserveWindowAt(now time.Time, nPackets uint32) (time.Time, time.Time) {
 	if nPackets == 0 {
-		return true
+		return time.Time{}, time.Time{}
 	}
 	d := time.Duration(nPackets) * usbFrameInterval
 	p.mu.Lock()
-	now := time.Now()
+	start := p.last
+	if start.IsZero() || now.After(start) {
+		start = now
+	}
+	due := start.Add(d)
+	p.last = due
+	p.mu.Unlock()
+	return start, due
+}
+
+// reserveWindow claims the next nPackets USB frame slots in submission order
+// and returns the [start, due) window for delivery and completion.
+func (p *isocPacer) reserveWindow(nPackets uint32) (time.Time, time.Time) {
+	return p.reserveWindowAt(time.Now(), nPackets)
+}
+
+// reserveAt claims nPackets USB frame slots relative to now, returning the
+// wall-clock deadline when those frames complete.
+func (p *isocPacer) reserveAt(now time.Time, nPackets uint32) time.Time {
+	if nPackets == 0 {
+		return time.Time{}
+	}
+	d := time.Duration(nPackets) * usbFrameInterval
+	p.mu.Lock()
 	start := p.last
 	if start.IsZero() || now.Sub(start) >= d {
 		// Idle (or backlogged by more than this URB's own duration): this
-		// URB is due immediately and anchors the next frame slot.
+		// URB anchors the next frame slot from now.
 		start = now
-	} else {
-		start = p.last
 	}
-	p.last = start.Add(d)
+	due := start.Add(d)
+	p.last = due
 	p.mu.Unlock()
+	return due
+}
 
-	wait := time.Until(start.Add(d))
+// reserve claims the next nPackets USB frame slots in submission order and
+// returns the wall-clock deadline when those frames complete.
+func (p *isocPacer) reserve(nPackets uint32) time.Time {
+	return p.reserveAt(time.Now(), nPackets)
+}
+
+func waitUntil(ctx context.Context, due time.Time) bool {
+	if due.IsZero() {
+		return true
+	}
+	wait := time.Until(due)
 	if wait <= 0 {
 		return true
 	}
@@ -1054,6 +1227,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
 	}
 }
 
+// wait blocks until nPackets USB frames have elapsed since the previous
+// reservation, or until ctx is cancelled. Returns false when cancelled.
+func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
+	return waitUntil(ctx, p.reserve(nPackets))
+}
+
 // isClientDisconnect tests whether an error represents a normal client
 // disconnect (EOF, ECONNRESET, broken pipe, or the Windows WSAECONNRESET
 // translated error). We treat those as normal client disconnects and log
@@ -1062,7 +1241,7 @@ func isClientDisconnect(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 		return true
 	}
 	var opErr *net.OpError
@@ -1075,7 +1254,7 @@ func isClientDisconnect(err error) bool {
 		}
 	}
 	e := strings.ToLower(err.Error())
-	if strings.Contains(e, "connection reset by peer") || strings.Contains(e, "forcibly closed") || strings.Contains(e, "an existing connection was forcibly closed") || strings.Contains(e, "aborted") {
+	if strings.Contains(e, "connection reset by peer") || strings.Contains(e, "forcibly closed") || strings.Contains(e, "use of closed network connection") || strings.Contains(e, "aborted") {
 		return true
 	}
 	return false

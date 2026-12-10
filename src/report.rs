@@ -37,6 +37,149 @@ impl Mode {
     }
 }
 
+/// 一条零分配的原始输入报告借用视图。
+#[derive(Debug, Clone, Copy)]
+pub struct InputReportRef<'a> {
+    pub mode: Mode,
+    pub report_id: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> InputReportRef<'a> {
+    pub fn new(data: &'a [u8]) -> Option<Self> {
+        let mode = Mode::from_input_len(data.len())?;
+        let report_id = *data.first()?;
+        Some(Self {
+            mode,
+            report_id,
+            data,
+        })
+    }
+
+    pub fn is_full_bluetooth(&self) -> bool {
+        self.mode == Mode::Bluetooth && self.report_id == 0x31
+    }
+
+    pub fn has_audio_payload(&self) -> bool {
+        self.is_full_bluetooth() && (self.data[1] & 0x02) != 0
+    }
+
+    pub fn battery_byte(&self) -> Option<u8> {
+        if self.is_full_bluetooth() && !self.has_audio_payload() {
+            self.data.get(54).copied()
+        } else {
+            None
+        }
+    }
+
+    pub fn usb_payload(&self) -> Option<[u8; 64]> {
+        if self.has_audio_payload() {
+            return None;
+        }
+        match (self.mode, self.report_id) {
+            (Mode::Usb, 0x01) if self.data.len() >= 64 => {
+                let mut out = [0u8; 64];
+                out.copy_from_slice(&self.data[..64]);
+                Some(out)
+            }
+            (Mode::Bluetooth, 0x31) if self.data.len() >= 66 => {
+                let mut out = [0u8; 64];
+                out[0] = 0x01; // USB 报告 ID
+                out[1..].copy_from_slice(&self.data[2..65]);
+                // 这是虚拟 USB 连接；不能把物理蓝牙的“USB 未连接”状态带给游戏。
+                out[54] |= 0x18;
+                Some(out)
+            }
+            (Mode::Bluetooth, 0x01) if self.data.len() >= 10 => {
+                let mut out = neutral_usb_report();
+                out[1..5].copy_from_slice(&self.data[1..5]);
+                out[5] = self.data[8];
+                out[6] = self.data[9];
+                out[7] = self.data[7] >> 2;
+                out[8] = self.data[5];
+                out[9] = self.data[6];
+                out[10] = self.data[7] & 0x03;
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn parse(&self) -> Option<ParsedState> {
+        if self.has_audio_payload() {
+            return None;
+        }
+        let base = match (self.mode, self.report_id) {
+            (Mode::Usb, 0x01) => 1,
+            (Mode::Bluetooth, 0x31) => 2,
+            // 蓝牙 0x01（DS4 兼容模式）布局不同，字段不全，单独处理。
+            (Mode::Bluetooth, 0x01) if self.data.len() >= 10 => {
+                return Some(ParsedState {
+                    lx: self.data[1],
+                    ly: self.data[2],
+                    rx: self.data[3],
+                    ry: self.data[4],
+                    l2: self.data[8],
+                    r2: self.data[9],
+                    seq: self.data[7] >> 2,
+                    buttons0: self.data[5],
+                    buttons1: self.data[6],
+                    buttons2: self.data[7] & 0x03,
+                    ..Default::default()
+                });
+            }
+            _ => return None,
+        };
+        let d = self.data;
+        if d.len() < base + 54 {
+            return None;
+        }
+        let at = |i: usize| d[base + i];
+        let u16_at = |i: usize| u16::from_le_bytes([d[base + i], d[base + i + 1]]);
+        let i16_at = |i: usize| u16_at(i) as i16;
+        let u32_at = |i: usize| {
+            u32::from_le_bytes([
+                d[base + i],
+                d[base + i + 1],
+                d[base + i + 2],
+                d[base + i + 3],
+            ])
+        };
+        Some(ParsedState {
+            lx: at(0),
+            ly: at(1),
+            rx: at(2),
+            ry: at(3),
+            l2: at(4),
+            r2: at(5),
+            seq: at(6),
+            buttons0: at(7),
+            buttons1: at(8),
+            buttons2: at(9),
+            motion: Motion {
+                gyro: [i16_at(15), i16_at(17), i16_at(19)],
+                accel: [i16_at(21), i16_at(23), i16_at(25)],
+                timestamp: u32_at(27),
+                temperature: at(31) as i8,
+            },
+            touch1: TouchPoint::from_bytes(&d[base + 32..base + 36]),
+            touch2: TouchPoint::from_bytes(&d[base + 36..base + 40]),
+            device_timestamp: u32_at(48),
+            battery_level: at(52) & 0x0F,
+            battery_status: at(52) >> 4,
+            connection: at(53),
+        })
+    }
+
+    pub fn microphone_frame(&self) -> Option<&'a [u8]> {
+        if self.has_audio_payload() && self.data.len() >= 3 + 71 {
+            Some(&self.data[3..3 + 71])
+        } else {
+            None
+        }
+    }
+}
+
 /// 一条原始输入报告。
 #[derive(Debug, Clone)]
 pub struct InputReport {
@@ -149,14 +292,19 @@ pub mod buttons {
 }
 
 impl InputReport {
+    pub fn as_ref(&self) -> InputReportRef<'_> {
+        InputReportRef {
+            mode: self.mode,
+            report_id: self.report_id,
+            data: &self.data,
+        }
+    }
+
     /// Battery is valid only in full, non-audio Bluetooth input reports.
     /// The bridge validates the transport CRC before parsing any fields.
+    #[cfg(test)]
     pub fn battery_byte(&self) -> Option<u8> {
-        if self.is_full_bluetooth() && !self.has_audio_payload() {
-            self.data.get(54).copied()
-        } else {
-            None
-        }
+        self.as_ref().battery_byte()
     }
     pub fn new(data: Vec<u8>) -> Option<Self> {
         let mode = Mode::from_input_len(data.len())?;
@@ -169,13 +317,15 @@ impl InputReport {
     }
 
     /// 是否为蓝牙完整报告（0x31）。
+    #[cfg(test)]
     pub fn is_full_bluetooth(&self) -> bool {
-        self.mode == Mode::Bluetooth && self.report_id == 0x31
+        self.as_ref().is_full_bluetooth()
     }
 
     /// 蓝牙完整报告里，byte 1 的 bit1 表示本帧是否携带音频载荷。
+    #[cfg(test)]
     pub fn has_audio_payload(&self) -> bool {
-        self.is_full_bluetooth() && (self.data[1] & 0x02) != 0
+        self.as_ref().has_audio_payload()
     }
 
     /// 取出 64 字节 USB 报告负载。
@@ -184,36 +334,7 @@ impl InputReport {
     /// - 蓝牙 0x31：跳过 2 字节头，取 64 字节（实测结论）。
     /// - 蓝牙 0x01：将兼容布局的基本按键重排，缺失的触摸点标为未激活。
     pub fn usb_payload(&self) -> Option<[u8; 64]> {
-        if self.has_audio_payload() {
-            return None;
-        }
-        match (self.mode, self.report_id) {
-            (Mode::Usb, 0x01) if self.data.len() >= 64 => {
-                let mut out = [0u8; 64];
-                out.copy_from_slice(&self.data[..64]);
-                Some(out)
-            }
-            (Mode::Bluetooth, 0x31) if self.data.len() >= 66 => {
-                let mut out = [0u8; 64];
-                out[0] = 0x01; // USB 报告 ID
-                out[1..].copy_from_slice(&self.data[2..65]);
-                // 这是虚拟 USB 连接；不能把物理蓝牙的“USB 未连接”状态带给游戏。
-                out[54] |= 0x18;
-                Some(out)
-            }
-            (Mode::Bluetooth, 0x01) if self.data.len() >= 10 => {
-                let mut out = neutral_usb_report();
-                out[1..5].copy_from_slice(&self.data[1..5]);
-                out[5] = self.data[8];
-                out[6] = self.data[9];
-                out[7] = self.data[7] >> 2;
-                out[8] = self.data[5];
-                out[9] = self.data[6];
-                out[10] = self.data[7] & 0x03;
-                Some(out)
-            }
-            _ => None,
-        }
+        self.as_ref().usb_payload()
     }
 
     /// 按各自布局解析出完整状态。
@@ -241,80 +362,13 @@ impl InputReport {
     ///
     /// USB 报告的负载从 offset 1 开始，蓝牙 0x31 从 offset 2 开始。
     pub fn parse(&self) -> Option<ParsedState> {
-        if self.has_audio_payload() {
-            return None;
-        }
-        let base = match (self.mode, self.report_id) {
-            (Mode::Usb, 0x01) => 1,
-            (Mode::Bluetooth, 0x31) => 2,
-            // 蓝牙 0x01（DS4 兼容模式）布局不同，字段不全，单独处理。
-            (Mode::Bluetooth, 0x01) if self.data.len() >= 10 => {
-                return Some(ParsedState {
-                    lx: self.data[1],
-                    ly: self.data[2],
-                    rx: self.data[3],
-                    ry: self.data[4],
-                    l2: self.data[8],
-                    r2: self.data[9],
-                    seq: self.data[7] >> 2,
-                    buttons0: self.data[5],
-                    buttons1: self.data[6],
-                    buttons2: self.data[7] & 0x03,
-                    ..Default::default()
-                });
-            }
-            _ => return None,
-        };
-        let d = &self.data;
-        // 至少需要读到 offset 53（连接状态）
-        if d.len() < base + 54 {
-            return None;
-        }
-        let at = |i: usize| d[base + i];
-        let u16_at = |i: usize| u16::from_le_bytes([d[base + i], d[base + i + 1]]);
-        let i16_at = |i: usize| u16_at(i) as i16;
-        let u32_at = |i: usize| {
-            u32::from_le_bytes([
-                d[base + i],
-                d[base + i + 1],
-                d[base + i + 2],
-                d[base + i + 3],
-            ])
-        };
-        Some(ParsedState {
-            lx: at(0),
-            ly: at(1),
-            rx: at(2),
-            ry: at(3),
-            l2: at(4),
-            r2: at(5),
-            seq: at(6),
-            buttons0: at(7),
-            buttons1: at(8),
-            buttons2: at(9),
-            motion: Motion {
-                gyro: [i16_at(15), i16_at(17), i16_at(19)],
-                accel: [i16_at(21), i16_at(23), i16_at(25)],
-                timestamp: u32_at(27),
-                temperature: at(31) as i8,
-            },
-            touch1: TouchPoint::from_bytes(&d[base + 32..base + 36]),
-            touch2: TouchPoint::from_bytes(&d[base + 36..base + 40]),
-            device_timestamp: u32_at(48),
-            battery_level: at(52) & 0x0F,
-            battery_status: at(52) >> 4,
-            connection: at(53),
-        })
+        self.as_ref().parse()
     }
 
     /// 蓝牙 0x31 报告里携带的麦克风 Opus 帧（71 字节）。
+    #[cfg(test)]
     pub fn microphone_frame(&self) -> Option<&[u8]> {
-        // Byte 2 varies between reports; it is not a fixed audio marker.
-        if self.has_audio_payload() && self.data.len() >= 3 + 71 {
-            Some(&self.data[3..3 + 71])
-        } else {
-            None
-        }
+        self.as_ref().microphone_frame()
     }
 }
 
@@ -585,6 +639,7 @@ mod tests {
         assert_eq!(p[0], 0x01);
         assert_eq!(p[1], 0xAA);
         assert_eq!(p[2], 0xBB);
+        assert!(r.is_full_bluetooth());
         assert!(!r.has_audio_payload());
     }
 

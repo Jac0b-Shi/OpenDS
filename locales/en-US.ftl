@@ -27,10 +27,18 @@ bridge-connection-resource-busy = Windows returned error 170 (resource in use) w
     Final error: { $error }
     Another program may already be accessing the physical controller or changing its protocol state. This does not identify the responsible process.
     Exit the game and other controller tools, reconnect with PS, and establish a stable OpenDS bridge before restarting the game.
+bridge-connection-resource-busy-hidden = Windows returned error 170 (resource in use) while reading the physical controller's feature reports, and this connection attempt then failed.
+    Final error: { $error }
+    If the controller was already connected before starting the bridge, a running game or Steam may still hold an existing handle (HidHide cannot revoke already-open handles). Keep the bridge running and press PS to reconnect once so HidHide pre-cloaking can block new opens.
+    If it still fails after reconnecting, close other controller tools or establish a stable bridge before launching the game.
 bridge-connection-lost-immediately = The Bluetooth controller disconnected { $milliseconds } ms after the bridge connected.
     Error: { $error }
     Possible causes include another application accessing the physical controller, a Bluetooth link or power problem, or conflicting controller output. This error alone does not identify the cause.
-    Exit the game and other controller tools, reconnect the controller, and start OpenDS first. Wait for a stable connection before starting the game. Some games enable full feedback only when the controller is present at launch.
+    Enable "Hide physical device" (HidHide) and start the bridge before pressing PS to connect, or exit the game and other controller tools, reconnect the controller, and wait for a stable bridge before launching the game. Some games enable full feedback only when the controller is present at launch.
+bridge-connection-lost-immediately-hidden = The Bluetooth controller disconnected { $milliseconds } ms after the bridge connected.
+    Error: { $error }
+    HidHide pre-cloaking is active, but it cannot revoke handles opened before the bridge started. If the controller was already connected while a game or Steam was running, you usually do not need to exit the game—keep the bridge running and press PS to reconnect once.
+    If it disconnects repeatedly after reconnecting, check Bluetooth signal/battery, other controller tools, or start a stable bridge before launching the game. Some games enable full feedback only when the controller is present at launch.
 bridge-connection-lost = The Bluetooth connection was lost after { $seconds } seconds.
     Error: { $error }
     Check the controller battery, Bluetooth signal, and other controller tools. Press PS to reconnect. If the problem occurs when starting a game, exit it and establish the bridge before restarting the game.
@@ -192,7 +200,7 @@ bridge-saved-controller-hidden-before-waiting = The selected Bluetooth controlle
 bridge-lightbar-feedback = Lightbar feedback: flags { $flags }, fade { $fade }, brightness { $brightness }, RGB { $rgb }, successful Bluetooth lightbar writes { $writes }.
 bridge-could-not-remember-controller = Could not remember the last connected controller: { $error }
 bridge-input-released-waiting-to-reconnect = Input released; waiting to reconnect
-bridge-input-probe-timeout = The Bluetooth device opened but did not provide valid controller input. Hiding and virtual device creation have been deferred. Check the Bluetooth connection and whether another controller application is taking control.
+bridge-input-probe-timeout = The Bluetooth device opened but did not provide valid controller input. Virtual device creation has been deferred. Check the Bluetooth connection and whether another controller application is taking control.
 # Parameters: $seconds
 bridge-retry-backoff = Repeated connection failures; retrying in { $seconds } seconds to reduce device reconnections. If Steam is running, check its Desktop Layout and Guide Button Chord settings.
 # Parameters: $pid
@@ -347,6 +355,7 @@ gui-physical-controller = Physical controller
 gui-audio-output = Audio output
 gui-override-headphone-volume = Override 3.5 mm volume (0–127)
 gui-headphone-fallback = Headphone volume when unset by game (0–127)
+gui-override-game-speaker-volume = Override in-game speaker volume
 gui-speaker-volume-percent = Speaker volume (0–200%)
 gui-haptics-gain-10-20 = Haptics gain · 10–20
 gui-haptics-strength = Native haptics strength

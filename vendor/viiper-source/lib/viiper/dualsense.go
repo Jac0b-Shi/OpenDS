@@ -391,26 +391,101 @@ func SetDualSenseOutputCallback(handle C.DSDeviceHandle, cb C.DSOutputCallback) 
 	return true
 }
 
-// dsAudioUnsubs tracks lib speaker-stream subscriptions per device handle
-// so re-registering replaces the old pumps and removal stops them.
-var (
-	dsAudioUnsubs   = map[deviceHandle]func(){}
-	dsAudioUnsubsMu sync.Mutex
-)
-
-func clearDSAudioSub(h deviceHandle) {
-	dsAudioUnsubsMu.Lock()
-	defer dsAudioUnsubsMu.Unlock()
-	if unsub, ok := dsAudioUnsubs[h]; ok {
-		unsub()
-		delete(dsAudioUnsubs, h)
-	}
+// dsSpeakerSub multiplexes PCM and stream-reset events for one device handle
+// through a single SubscribeSpeaker() channel and goroutine so on_reset and
+// on_audio always execute in strict USB submission order.
+type dsSpeakerSub struct {
+	mu      sync.Mutex
+	audioCb C.DSAudioCallback
+	resetCb C.DSSpeakerResetCallback
+	unsub   func()
+	done    chan struct{}
 }
 
-func trackDSAudioSub(h deviceHandle, unsub func()) {
-	dsAudioUnsubsMu.Lock()
-	defer dsAudioUnsubsMu.Unlock()
-	dsAudioUnsubs[h] = unsub
+var (
+	dsSpeakerSubs   = map[deviceHandle]*dsSpeakerSub{}
+	dsSpeakerSubsMu sync.Mutex
+)
+
+func updateDSSpeakerSub(handle C.DSDeviceHandle, dsDevice *dualsense.DualSense, setAudio bool, audioCb C.DSAudioCallback, setReset bool, resetCb C.DSSpeakerResetCallback) {
+	h := deviceHandle(handle)
+	dsSpeakerSubsMu.Lock()
+	sub, exists := dsSpeakerSubs[h]
+	if !exists {
+		if (setAudio && audioCb == nil) || (setReset && resetCb == nil) {
+			dsSpeakerSubsMu.Unlock()
+			return
+		}
+		ch, unsub := dsDevice.SubscribeSpeaker()
+		sub = &dsSpeakerSub{
+			unsub: unsub,
+			done:  make(chan struct{}),
+		}
+		if setAudio {
+			sub.audioCb = audioCb
+		}
+		if setReset {
+			sub.resetCb = resetCb
+		}
+		dsSpeakerSubs[h] = sub
+		dsSpeakerSubsMu.Unlock()
+		go func(s *dsSpeakerSub) {
+			defer close(s.done)
+			for ev := range ch {
+				s.mu.Lock()
+				if ev.Reset {
+					if s.resetCb != nil {
+						C.viiper_call_ds_reset(s.resetCb, handle)
+					}
+					s.mu.Unlock()
+					continue
+				}
+				if len(ev.PCM) > 0 && s.audioCb != nil {
+					pcm := ev.PCM
+					C.viiper_call_ds_audio(s.audioCb, handle,
+						(*C.uint8_t)(unsafe.Pointer(&pcm[0])),
+						C.size_t(len(pcm)),
+					)
+				}
+				s.mu.Unlock()
+			}
+		}(sub)
+		return
+	}
+	sub.mu.Lock()
+	if setAudio {
+		sub.audioCb = audioCb
+	}
+	if setReset {
+		sub.resetCb = resetCb
+	}
+	empty := sub.audioCb == nil && sub.resetCb == nil
+	sub.mu.Unlock()
+	if empty {
+		delete(dsSpeakerSubs, h)
+		dsSpeakerSubsMu.Unlock()
+		sub.unsub()
+		<-sub.done
+		return
+	}
+	dsSpeakerSubsMu.Unlock()
+}
+
+func clearDSSpeakerSub(h deviceHandle) {
+	dsSpeakerSubsMu.Lock()
+	sub, ok := dsSpeakerSubs[h]
+	if ok {
+		delete(dsSpeakerSubs, h)
+	}
+	dsSpeakerSubsMu.Unlock()
+	if ok {
+		sub.mu.Lock()
+		sub.audioCb = nil
+		sub.resetCb = nil
+		sub.mu.Unlock()
+		sub.unsub()
+		<-sub.done
+	}
 }
 
 // SetDualSenseAudioOutCallback sets a callback invoked with the exact bytes
@@ -429,24 +504,7 @@ func SetDualSenseAudioOutCallback(handle C.DSDeviceHandle, cb C.DSAudioCallback)
 	if !ok {
 		return false
 	}
-	clearDSAudioSub(deviceHandle(handle))
-	if cb == nil {
-		return true
-	}
-	ch, unsub := dsDevice.SubscribeSpeaker()
-	trackDSAudioSub(deviceHandle(handle), unsub)
-	go func() {
-		for ev := range ch {
-			if ev.Reset || len(ev.PCM) == 0 {
-				continue
-			}
-			pcm := ev.PCM
-			C.viiper_call_ds_audio(cb, handle,
-				(*C.uint8_t)(unsafe.Pointer(&pcm[0])),
-				C.size_t(len(pcm)),
-			)
-		}
-	}()
+	updateDSSpeakerSub(handle, dsDevice, true, cb, false, nil)
 	return true
 }
 
@@ -466,42 +524,8 @@ func SetDualSenseSpeakerResetCallback(handle C.DSDeviceHandle, cb C.DSSpeakerRes
 	if !ok {
 		return false
 	}
-	clearDSResetSub(deviceHandle(handle))
-	if cb == nil {
-		return true
-	}
-	ch, unsub := dsDevice.SubscribeSpeaker()
-	trackDSResetSub(deviceHandle(handle), unsub)
-	go func() {
-		for ev := range ch {
-			if !ev.Reset {
-				continue
-			}
-			C.viiper_call_ds_reset(cb, handle)
-		}
-	}()
+	updateDSSpeakerSub(handle, dsDevice, false, nil, true, cb)
 	return true
-}
-
-// dsResetUnsubs tracks lib reset-callback subscriptions per device handle.
-var (
-	dsResetUnsubs   = map[deviceHandle]func(){}
-	dsResetUnsubsMu sync.Mutex
-)
-
-func clearDSResetSub(h deviceHandle) {
-	dsResetUnsubsMu.Lock()
-	defer dsResetUnsubsMu.Unlock()
-	if unsub, ok := dsResetUnsubs[h]; ok {
-		unsub()
-		delete(dsResetUnsubs, h)
-	}
-}
-
-func trackDSResetSub(h deviceHandle, unsub func()) {
-	dsResetUnsubsMu.Lock()
-	defer dsResetUnsubsMu.Unlock()
-	dsResetUnsubs[h] = unsub
 }
 
 // SetDualSenseRealtimeHapticsCallback sets a callback invoked with the
@@ -761,8 +785,7 @@ func RemoveDualSenseDevice(handle C.DSDeviceHandle) bool {
 	shw.deviceHandles[busID] = slices.DeleteFunc(shw.deviceHandles[busID], func(h deviceHandle) bool {
 		return h == deviceHandle(handle)
 	})
-	clearDSAudioSub(deviceHandle(handle))
-	clearDSResetSub(deviceHandle(handle))
+	clearDSSpeakerSub(deviceHandle(handle))
 	clearDSHapticsSub(deviceHandle(handle))
 	dh.Delete()
 

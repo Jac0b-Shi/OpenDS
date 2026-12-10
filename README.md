@@ -100,7 +100,7 @@ haptics_gain=10
 | Key | Meaning |
 | --- | --- |
 | `port` | virtual device port |
-| `buffer` | speaker/haptics buffer blocks, 1–128, default 4, about 10.7 ms each. More is not better: fewer blocks means less lag but breaks up on a jittery link, more survives stalls but pushes sound and rumble behind the picture. Pick by trying it — on some setups a single block is the most stable |
+| `buffer` | speaker/haptics queue capacity in 10.7 ms blocks, 1–128 (default 4). The queue holds at least 12 blocks for USB warmup bursts. Values above 12 add headroom for link stalls |
 | `audio` | speaker audio toggle |
 | `haptics_gain` | haptic intensity, 10–20 |
 | `speaker_volume_percent` | speaker volume, 0–200%, default 100%. Scales on top of whatever volume the game sets |
@@ -149,7 +149,7 @@ The controller speaker has its own volume, set by the game through the output re
 
 **Audio stutters**
 
-Check the `buffer` block count first. **More is not better** — extra blocks push sound and rumble further behind the picture. Work up from small values (1, 16, 32, 64), playing the **Classic rumble test** and **Native haptics test** in **Connection and feedback** after each change, and keep whichever feels most responsive. When the link is steady, fewer blocks are often the steadier choice — one block is enough on some setups.
+Start with the default `buffer` of 4. Playback starts with one block available, and automatic pacing and backlog trimming keep steady-state latency low. If audio or haptics break up during link stalls, try 16 or 32 to give the queue more headroom.
 
 **Steam games misbehave**
 

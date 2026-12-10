@@ -697,9 +697,7 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
 		}
 	}
 	d.mtx.Unlock()
-	// Streaming generation change on either audio interface: subscribers
-	// flush previous-generation PCM.
-	if changed && (iface == 1 || iface == 2) {
+	if changed && iface == 1 {
 		d.fireSpeakerEvent(SpeakerEvent{Reset: true})
 		d.fireHapticsEvent(HapticsEvent{Reset: true})
 	}

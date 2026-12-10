@@ -27,10 +27,18 @@ bridge-connection-resource-busy = 本次读取真实手柄特性时，Windows �
     最终错误：{ $error }
     可能有其他程序同时访问物理手柄或改变其协议状态；这还不能确定具体是哪一个进程。
     请退出游戏和其他手柄工具，按 PS 键重连，先建立稳定的 OpenDS 桥接，再重新打开游戏。
+bridge-connection-resource-busy-hidden = 本次读取真实手柄特性时，Windows 返回过 170（请求的资源正在使用），随后连接失败。
+    最终错误：{ $error }
+    如果启动桥接前手柄已连接，运行中的游戏或 Steam 可能仍持有旧句柄（HidHide 无法撤销已打开的句柄）。请保持桥接运行并按 PS 键重连一次，预隐藏会持续拦截新占用。
+    若重连后仍失败，再关闭其他手柄工具或先建立稳定桥接后再启动游戏。
 bridge-connection-lost-immediately = 桥接连接后 { $milliseconds } 毫秒内，蓝牙手柄断开。
     原始错误：{ $error }
     可能原因包括其他程序访问物理手柄、蓝牙链路或供电异常、手柄输出冲突；仅凭此错误无法确定是哪一种。
-    请先退出游戏和其他手柄工具，按 PS 键重连手柄，先启动 OpenDS 并等待连接稳定，再打开游戏。部分游戏只在启动时识别完整反馈能力。
+    建议开启“隐藏物理设备”（HidHide）并先启动桥接再按 PS 键连接；或退出游戏及其他手柄工具，等待 OpenDS 连接稳定后再打开游戏。部分游戏只在启动时识别完整反馈能力。
+bridge-connection-lost-immediately-hidden = 桥接连接后 { $milliseconds } 毫秒内，蓝牙手柄断开。
+    原始错误：{ $error }
+    HidHide 预隐藏已生效，但它无法撤销启动桥接前已被打开的旧句柄。如果点击启动前手柄已经连在电脑上，通常无需退出游戏或 Steam——保持桥接运行，直接按 PS 键重连一次即可。
+    若重连后仍反复断开，再检查蓝牙信号/电量、其他手柄工具，或先建立稳定桥接再启动游戏。部分游戏只在启动时识别完整反馈能力。
 bridge-connection-lost = 蓝牙连接在持续 { $seconds } 秒后中断。
     原始错误：{ $error }
     请检查手柄电量、蓝牙信号和其他手柄工具，按 PS 键重新连接。如果只在启动游戏时发生，请先退出游戏，建立桥接后再启动游戏。
@@ -192,7 +200,7 @@ bridge-saved-controller-hidden-before-waiting = 已提前隐藏选定的蓝牙�
 bridge-lightbar-feedback = 灯带反馈：标志 { $flags }，渐变 { $fade }，亮度 { $brightness }，RGB { $rgb }，蓝牙灯带写入成功 { $writes } 次。
 bridge-could-not-remember-controller = 无法保存最近连接的手柄：{ $error }
 bridge-input-released-waiting-to-reconnect = 已释放输入，等待重新连接
-bridge-input-probe-timeout = 蓝牙设备可打开，但未收到有效按键输入；暂不隐藏或创建虚拟手柄。请确认蓝牙连接，并检查其他手柄软件是否正在接管。
+bridge-input-probe-timeout = 蓝牙设备可打开，但未收到有效按键输入；暂未创建虚拟手柄。请确认蓝牙连接，并检查其他手柄软件是否正在接管。
 # Parameters: $seconds
 bridge-retry-backoff = 连续建链失败；将在 { $seconds } 秒后重试，减少设备反复插拔。若 Steam 正在后台运行，请检查其桌面布局和指南键组合设置。
 # Parameters: $pid
@@ -347,6 +355,7 @@ gui-physical-controller = 物理手柄
 gui-audio-output = 声音输出
 gui-override-headphone-volume = 手动覆盖 3.5 mm 耳机音量（0–127）
 gui-headphone-fallback = 游戏未指定时的耳机音量（0–127）
+gui-override-game-speaker-volume = 接管游戏内扬声器音量
 gui-speaker-volume-percent = 扬声器音量（0–200%）
 gui-haptics-gain-10-20 = 触觉增益  ·  10–20
 gui-haptics-strength = 原生触觉强度

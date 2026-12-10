@@ -113,6 +113,7 @@ pub struct Config {
     /// 0 自动（优先游戏路由，其次耳机插入状态），1 扬声器，2 耳机。
     pub audio_route: u8,
     pub speaker_volume_percent: u8,
+    pub override_game_speaker_volume: bool,
     /// 开启手动覆盖时使用的耳机音量。
     pub headphone_override_volume: u8,
     pub headphone_volume_override: bool,
@@ -163,6 +164,7 @@ impl Default for Config {
             microphone_buffer_ms: 128,
             audio_route: 0,
             speaker_volume_percent: 100,
+            override_game_speaker_volume: false,
             headphone_override_volume: Self::DEFAULT_HEADPHONE_VOLUME,
             headphone_volume_override: false,
             headphone_fallback_volume: Self::DEFAULT_HEADPHONE_VOLUME,
@@ -191,7 +193,7 @@ impl Config {
             .speaker_volume_percent
             .min(Self::MAX_SPEAKER_VOLUME_PERCENT);
         #[cfg(feature = "paired-feedback-experiment")]
-        if !(16..=128).contains(&self.paired_device_buffer) || self.paired_device_buffer % 8 != 0 {
+        if !(16..=128).contains(&self.paired_device_buffer) {
             self.paired_device_buffer = Self::DEFAULT_PAIRED_DEVICE_BUFFER;
         }
         if self.port == 0 {
@@ -361,6 +363,7 @@ impl Config {
                         )
                     })?);
                 }
+                "override_game_speaker_volume" => boolean!(override_game_speaker_volume),
                 "speaker_volume_percent" => {
                     number!(speaker_volume_percent);
                     speaker_percent_seen = true;
@@ -493,6 +496,7 @@ impl Config {
             microphone_buffer_ms,
             audio_route,
             speaker_volume_percent,
+            override_game_speaker_volume,
             headphone_override_volume,
             headphone_volume_override,
             headphone_fallback_volume,
@@ -564,11 +568,12 @@ mod tests {
     #[cfg(feature = "paired-feedback-experiment")]
     #[test]
     fn paired_buffer_accepts_each_slider_step_and_preserves_legacy_depths() {
-        for depth in (16..=128).step_by(8) {
+        assert_eq!(Config::parse("").unwrap().paired_device_buffer, 96);
+        for depth in 16..=128 {
             let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
             assert_eq!(config.paired_device_buffer, depth);
         }
-        for depth in [0, 17, 136, 255] {
+        for depth in [0, 15, 129, 255] {
             let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
             assert_eq!(
                 config.paired_device_buffer,

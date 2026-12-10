@@ -35,11 +35,18 @@ pub struct RumbleMixer {
 impl RumbleMixer {
     pub fn mix(&mut self, haptics: &mut [u8; HAPTICS_BYTES], left: u8, right: u8) {
         let rate = HAPTICS_FRAMES as f64 / (FRAMES_PER_BLOCK as f64 / SAMPLE_RATE as f64);
-        let smooth = 1.0 - (-1.0 / (0.05 * rate)).exp();
+        // 快起振（5 ms）减少传统震动起振迟滞，同时保留 30 ms 平滑衰减避免爆音。
+        let attack = 1.0 - (-1.0 / (0.005 * rate)).exp();
+        let release = 1.0 - (-1.0 / (0.030 * rate)).exp();
         let target = [left as f64 / 255.0, right as f64 / 255.0];
         for frame in haptics.chunks_exact_mut(2) {
             let mut wave = 0.0;
             for (i, hz) in [60.0, 180.0].into_iter().enumerate() {
+                let smooth = if target[i] > self.magnitude[i] {
+                    attack
+                } else {
+                    release
+                };
                 self.magnitude[i] += (target[i] - self.magnitude[i]) * smooth;
                 self.phase[i] = (self.phase[i] + hz / rate).fract();
                 wave += self.magnitude[i] * (std::f64::consts::TAU * self.phase[i]).sin();
@@ -320,6 +327,7 @@ pub fn extract_haptics(pcm: &[i16], gain: f32) -> [u8; HAPTICS_BYTES] {
 
 /// 后两路音圈各自低通抽取；绝不把扬声器的前两路混进触觉。
 /// 缺失的帧补静音，左右相位和强度分别保留。
+#[cfg(test)]
 pub fn extract_stereo_haptics(pcm: &[i16], channels: usize, gain: f32) -> [u8; HAPTICS_BYTES] {
     let mut out = [0; HAPTICS_BYTES];
     if !matches!(channels, 2 | 4) {
@@ -336,6 +344,194 @@ pub fn extract_stereo_haptics(pcm: &[i16], channels: usize, gain: f32) -> [u8; H
         }
     }
     out
+}
+
+/// 二阶双二阶滤波器（Direct Form II Transposed，使用 f64 保持 20 Hz / 48 kHz 精度）。
+#[derive(Debug, Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Biquad {
+    fn lowpass(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = std::f64::consts::TAU * fc / fs;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 - cos_w0) * 0.5 / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: (1.0 - cos_w0) * 0.5 / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn highpass(fs: f64, fc: f64, q: f64) -> Self {
+        let w0 = std::f64::consts::TAU * fc / fs;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 + cos_w0) * 0.5 / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: (1.0 + cos_w0) * 0.5 / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z1;
+        let z1 = self.b1 * x - self.a1 * y + self.z2;
+        let z2 = self.b2 * x - self.a2 * y;
+        self.z1 = if z1.abs() < 1e-20 { 0.0 } else { z1 };
+        self.z2 = if z2.abs() < 1e-20 { 0.0 } else { z2 };
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// 平滑软拐点保护：0.90 以下严格 1:1 线性，越界时以 tanh 平滑逼近 ±1.0，避免高增益硬削顶。
+#[inline]
+fn soft_saturate(x: f64) -> f64 {
+    const KNEE: f64 = 0.90;
+    const HEADROOM: f64 = 1.0 - KNEE;
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh())
+    }
+}
+
+/// 蓝牙触觉下采样 DSP 处理器：
+/// 48 kHz 20 Hz 高通去直流 + 900 Hz 四阶 Butterworth 低通抗混叠
+/// → 3 kHz 立体声抽取 → 声道联动越界峰值限幅 + 软拐点保护 + 四舍五入 8-bit 量化。
+pub struct HapticsDsp {
+    hp: [Biquad; 2],
+    lp1: [Biquad; 2],
+    lp2: [Biquad; 2],
+    limiter_gain: f64,
+    limiter_release: f64,
+}
+
+impl Default for HapticsDsp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HapticsDsp {
+    const HIGHPASS_HZ: f64 = 20.0;
+    const LOWPASS_HZ: f64 = 900.0;
+    // 4th-order Butterworth cascaded biquad Q values: 1/(2 cos(3π/8)) and 1/(2 cos(π/8)).
+    const BUTTERWORTH_Q1: f64 = 0.541_196_100_146_197;
+    const BUTTERWORTH_Q2: f64 = 1.306_562_964_876_376_6;
+    const LIMITER_CEILING: f64 = 1.35;
+    const LIMITER_RELEASE_SECS: f64 = 0.080;
+
+    pub fn new() -> Self {
+        let fs = SAMPLE_RATE as f64;
+        let haptic_rate = SAMPLE_RATE as f64 / HAPTICS_DECIMATION as f64;
+        let hp = Biquad::highpass(fs, Self::HIGHPASS_HZ, std::f64::consts::FRAC_1_SQRT_2);
+        let lp1 = Biquad::lowpass(fs, Self::LOWPASS_HZ, Self::BUTTERWORTH_Q1);
+        let lp2 = Biquad::lowpass(fs, Self::LOWPASS_HZ, Self::BUTTERWORTH_Q2);
+        Self {
+            hp: [hp, hp],
+            lp1: [lp1, lp1],
+            lp2: [lp2, lp2],
+            limiter_gain: 1.0,
+            limiter_release: 1.0 - (-1.0 / (haptic_rate * Self::LIMITER_RELEASE_SECS)).exp(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for ch in 0..2 {
+            self.hp[ch].reset();
+            self.lp1[ch].reset();
+            self.lp2[ch].reset();
+        }
+        self.limiter_gain = 1.0;
+    }
+
+    pub fn process_stereo(
+        &mut self,
+        pcm: &[i16],
+        channels: usize,
+        gain: f32,
+    ) -> [u8; HAPTICS_BYTES] {
+        let mut out = [0u8; HAPTICS_BYTES];
+        if !matches!(channels, 2 | 4) {
+            return out;
+        }
+        let effective_gain = if gain.is_finite() && gain > 0.0 {
+            gain as f64
+        } else {
+            0.0
+        };
+        let first = channels - 2;
+        let inv_scale = 1.0 / (32768.0 * HAPTICS_DECIMATION as f64);
+
+        for i in 0..HAPTICS_FRAMES {
+            let mut frame = [0.0f64; 2];
+            for ch in 0..2 {
+                let mut sum = 0.0;
+                for f in i * HAPTICS_DECIMATION..(i + 1) * HAPTICS_DECIMATION {
+                    let x = pcm.get(f * channels + first + ch).copied().unwrap_or(0) as f64;
+                    let y = self.hp[ch].tick(x);
+                    let y = self.lp1[ch].tick(y);
+                    let y = self.lp2[ch].tick(y);
+                    sum += y;
+                }
+                frame[ch] = sum * inv_scale * effective_gain;
+            }
+            let peak = frame[0].abs().max(frame[1].abs());
+            let target_gain = if peak.is_finite() && peak > Self::LIMITER_CEILING {
+                Self::LIMITER_CEILING / peak
+            } else {
+                1.0
+            };
+            if target_gain < self.limiter_gain {
+                self.limiter_gain = target_gain;
+            } else {
+                self.limiter_gain += (target_gain - self.limiter_gain) * self.limiter_release;
+            }
+            // 由立体声峰值统一计算软保护缩放系数，保持左右声道比例与动态平衡。
+            let limited_peak = peak * self.limiter_gain;
+            let sat_gain = if limited_peak.is_finite() && limited_peak > 1e-12 {
+                soft_saturate(limited_peak) / limited_peak
+            } else {
+                1.0
+            };
+            let total_gain = self.limiter_gain * sat_gain;
+            for ch in 0..2 {
+                let shaped = frame[ch] * total_gain;
+                let quantized = if shaped.is_finite() {
+                    (shaped * 127.0).round().clamp(-128.0, 127.0) as i8
+                } else {
+                    0
+                };
+                out[i * 2 + ch] = quantized as u8;
+            }
+        }
+        out
+    }
 }
 
 /// 4 声道交错 PCM → 2 声道，并做单声道化。
@@ -426,6 +622,22 @@ mod tests {
         let expected = untouched;
         RumbleMixer::default().mix(&mut untouched, 0, 0);
         assert_eq!(untouched, expected);
+    }
+
+    #[test]
+    fn classic_rumble_attack_reaches_strong_amplitude_within_first_block() {
+        let mut mixer = RumbleMixer::default();
+        let mut first = [0; HAPTICS_BYTES];
+        mixer.mix(&mut first, 255, 0);
+        let peak = first
+            .iter()
+            .map(|&v| (v as i8).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak >= 80,
+            "first 10.67 ms block should reach strong amplitude quickly, got peak={peak}"
+        );
     }
 
     #[test]
@@ -584,5 +796,105 @@ mod tests {
     fn route_tags() {
         assert_eq!(route::SPEAKER, 0x93);
         assert_eq!(route::HEADSET, 0x96);
+    }
+
+    #[test]
+    fn haptics_dsp_preserves_faint_detail_and_attenuates_dc_and_aliasing() {
+        // 1. Faint 100 Hz haptic texture (~160/32768): stock truncates to 0, DSP preserves it.
+        let mut dsp = HapticsDsp::new();
+        let mut faint_block = vec![0i16; FRAMES_PER_BLOCK * 2];
+        let mut stock_peak = 0i8;
+        let mut dsp_peak = 0i8;
+        for blk in 0..4 {
+            for f in 0..FRAMES_PER_BLOCK {
+                let t = (blk * FRAMES_PER_BLOCK + f) as f64 / SAMPLE_RATE as f64;
+                let s = (160.0 * (std::f64::consts::TAU * 100.0 * t).sin()).round() as i16;
+                faint_block[f * 2] = s;
+                faint_block[f * 2 + 1] = -s;
+            }
+            let raw = extract_stereo_haptics(&faint_block, 2, 1.0);
+            let proc_out = dsp.process_stereo(&faint_block, 2, 1.0);
+            for b in raw {
+                stock_peak = stock_peak.max((b as i8).saturating_abs());
+            }
+            for b in proc_out {
+                dsp_peak = dsp_peak.max((b as i8).saturating_abs());
+            }
+        }
+        assert_eq!(stock_peak, 0, "stock truncation drops sub-LSB faint detail");
+        assert!(
+            dsp_peak >= 1,
+            "DSP should recover faint detail (got {dsp_peak})"
+        );
+
+        // 2. High-frequency out-of-band 4 kHz signal should be strongly attenuated before 3 kHz decimation.
+        dsp.reset();
+        let mut hf_block = vec![0i16; FRAMES_PER_BLOCK * 2];
+        let mut hf_peak = 0i8;
+        for blk in 0..6 {
+            for f in 0..FRAMES_PER_BLOCK {
+                let t = (blk * FRAMES_PER_BLOCK + f) as f64 / SAMPLE_RATE as f64;
+                let s = (24000.0 * (std::f64::consts::TAU * 4000.0 * t).sin()).round() as i16;
+                hf_block[f * 2] = s;
+                hf_block[f * 2 + 1] = s;
+            }
+            let out = dsp.process_stereo(&hf_block, 2, 1.0);
+            if blk >= 2 {
+                for b in out {
+                    hf_peak = hf_peak.max((b as i8).saturating_abs());
+                }
+            }
+        }
+        assert!(
+            hf_peak <= 2,
+            "4 kHz aliasing should be heavily suppressed (got {hf_peak})"
+        );
+
+        // 3. Constant DC offset decays toward zero through the 20 Hz high-pass filter.
+        dsp.reset();
+        let dc_block = vec![12000i16; FRAMES_PER_BLOCK * 2];
+        let mut last_dc = [0u8; HAPTICS_BYTES];
+        for _ in 0..20 {
+            last_dc = dsp.process_stereo(&dc_block, 2, 1.0);
+        }
+        let dc_tail_peak = last_dc
+            .iter()
+            .map(|&b| (b as i8).saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            dc_tail_peak <= 2,
+            "DC offset should decay (got {dc_tail_peak})"
+        );
+
+        // 4. Linked-stereo peak limiter preserves L/R balance under boosted loud peaks without NaN/overflow.
+        dsp.reset();
+        let mut loud_block = vec![0i16; FRAMES_PER_BLOCK * 2];
+        let mut max_left = 0i8;
+        let mut max_right = 0i8;
+        for blk in 0..4 {
+            for f in 0..FRAMES_PER_BLOCK {
+                let t = (blk * FRAMES_PER_BLOCK + f) as f64 / SAMPLE_RATE as f64;
+                let wave = (std::f64::consts::TAU * 120.0 * t).sin();
+                loud_block[f * 2] = (30000.0 * wave).round() as i16;
+                loud_block[f * 2 + 1] = (15000.0 * wave).round() as i16;
+            }
+            let out = dsp.process_stereo(&loud_block, 2, 2.0);
+            if blk >= 1 {
+                for pair in out.chunks_exact(2) {
+                    max_left = max_left.max((pair[0] as i8).saturating_abs());
+                    max_right = max_right.max((pair[1] as i8).saturating_abs());
+                }
+            }
+        }
+        assert!(
+            max_left >= 115,
+            "loud channel should reach full punch (got {max_left})"
+        );
+        let ratio = max_left as f64 / max_right.max(1) as f64;
+        assert!(
+            (1.85..=2.15).contains(&ratio),
+            "linked limiter + soft saturation should preserve 2:1 L/R balance (L={max_left}, R={max_right}, ratio={ratio:.2})"
+        );
     }
 }
