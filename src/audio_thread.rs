@@ -570,15 +570,6 @@ pub fn audio_state(game: &[u8; 47], cfg: &Config, headset: bool) -> ([u8; 47], u
     } else if game[0] & ALLOW_HEADPHONE_VOLUME == 0 {
         s[4] = cfg.headphone_fallback_volume;
     }
-    let speaker_volume = if game[0] & ALLOW_SPEAKER_VOLUME == 0
-        || (cfg.audio_route == 1 && cfg.override_game_speaker_volume)
-    {
-        255
-    } else {
-        game[5]
-    };
-    let speaker_percent = u16::from(cfg.speaker_volume_percent.min(100));
-    s[5] = ((u16::from(speaker_volume) * speaker_percent + 50) / 100) as u8;
     let path = match cfg.audio_route {
         1 => 0x30,
         2 => 0,
@@ -586,6 +577,15 @@ pub fn audio_state(game: &[u8; 47], cfg: &Config, headset: bool) -> ([u8; 47], u
         _ if headset => 0,
         _ => 0x30,
     };
+    let speaker_volume = if game[0] & ALLOW_SPEAKER_VOLUME == 0
+        || (path == 0x30 && cfg.override_game_speaker_volume)
+    {
+        255
+    } else {
+        game[5]
+    };
+    let speaker_percent = u16::from(cfg.speaker_volume_percent.min(100));
+    s[5] = ((u16::from(speaker_volume) * speaker_percent + 50) / 100) as u8;
     s[7] = (s[7] & !0x30) | path;
     s[0] |= 0xB0;
     for value in &mut s[2..4] {
@@ -2719,7 +2719,7 @@ mod tests {
         assert_eq!(audio_state(&[0; 47], &c, true).1, audio::route::SPEAKER);
     }
     #[test]
-    fn speaker_volume_override_applies_only_to_forced_speaker_route() {
+    fn speaker_volume_override_follows_the_effective_audio_route() {
         let mut game = [0; 47];
         game[0] = ALLOW_SPEAKER_VOLUME;
         let mut cfg = Config {
@@ -2742,13 +2742,27 @@ mod tests {
         assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
 
         cfg.speaker_volume_percent = 50;
-        for route in [0, 2] {
-            cfg.audio_route = route;
-            assert_eq!(audio_state(&game, &cfg, false).0[5], 0);
-            game[5] = 120;
-            assert_eq!(audio_state(&game, &cfg, false).0[5], 60);
-            game[5] = 0;
-        }
+        cfg.audio_route = 0;
+        assert_eq!(audio_state(&game, &cfg, false).0[5], 128);
+        assert_eq!(audio_state(&game, &cfg, true).0[5], 0);
+
+        game[0] |= crate::output::valid0::ALLOW_AUDIO_CONTROL;
+        game[5] = 120;
+        game[7] = 0x30;
+        let (state, route) = audio_state(&game, &cfg, true);
+        assert_eq!(state[5], 128);
+        assert_eq!(route, audio::route::SPEAKER);
+
+        game[7] = 0;
+        let (state, route) = audio_state(&game, &cfg, false);
+        assert_eq!(state[5], 60);
+        assert_eq!(route, audio::route::HEADSET);
+
+        cfg.audio_route = 2;
+        game[7] = 0x30;
+        let (state, route) = audio_state(&game, &cfg, false);
+        assert_eq!(state[5], 60);
+        assert_eq!(route, audio::route::HEADSET);
     }
     #[test]
     fn manual_headphone_volume_overrides_only_the_game_headphone_field() {

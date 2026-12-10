@@ -185,7 +185,7 @@ impl Config {
     pub const MAX_HEADPHONE_VOLUME: u8 = 127;
 
     #[cfg(feature = "paired-feedback-experiment")]
-    pub const DEFAULT_PAIRED_DEVICE_BUFFER: u8 = 40;
+    pub const DEFAULT_PAIRED_DEVICE_BUFFER: u8 = 96;
 
     /// 将配置值限制在支持的范围内。
     pub fn clamp(&mut self) {
@@ -568,6 +568,7 @@ mod tests {
     #[cfg(feature = "paired-feedback-experiment")]
     #[test]
     fn paired_buffer_accepts_each_slider_step_and_preserves_legacy_depths() {
+        assert_eq!(Config::parse("").unwrap().paired_device_buffer, 96);
         for depth in 16..=128 {
             let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
             assert_eq!(config.paired_device_buffer, depth);

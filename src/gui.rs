@@ -511,7 +511,6 @@ impl App {
                 crate::tr!(gui_override_game_speaker_volume),
                 cfg.override_game_speaker_volume
             );
-            ui.speaker_override.set_enabled(cfg.audio_route == 1);
             cb!(
                 headphone_override,
                 crate::tr!(gui_override_headphone_volume),
@@ -2707,10 +2706,6 @@ impl App {
                     .store(db as u32, Ordering::Relaxed);
             }
             return;
-        }
-        if event == E::OnComboxBoxSelection && handle == self.route {
-            self.speaker_override
-                .set_enabled(self.route.selection() == Some(1));
         }
         if matches!(self.page.get(), 2 | 5)
             && (event == E::OnTextInput
