@@ -48,7 +48,15 @@ The GUI covers everyday use. The commands are for scripting, batch changes, and 
 .\opends.exe list         # list paired Bluetooth controllers
 .\opends.exe doctor       # check dependencies
 .\opends.exe restore      # restore a hidden controller
+.\opends.exe stop         # ask the running instance to stop bridging
+.\opends.exe quit         # ask the running instance to exit
 ```
+
+`stop` and `quit` go over a local named pipe to the running instance, so they need no extra privileges; with nothing running they report an error.
+
+## Checking for updates
+
+**Check for updates** in Diagnostics queries GitHub and Gitee once each and keeps the higher version. When a newer release exists it offers to open the release page — nothing is downloaded or replaced automatically.
 
 ## Dependencies
 
@@ -95,6 +103,7 @@ haptics_gain=10
 | `buffer` | speaker/haptics buffer blocks, 1–128, default 4, about 10.7 ms each. More is not better: fewer blocks means less lag but breaks up on a jittery link, more survives stalls but pushes sound and rumble behind the picture. Pick by trying it — on some setups a single block is the most stable |
 | `audio` | speaker audio toggle |
 | `haptics_gain` | haptic intensity, 10–20 |
+| `speaker_volume_percent` | speaker volume, 0–200%, default 100%. Scales on top of whatever volume the game sets |
 | `microphone_gain_db` | microphone gain, 0–50 dB, peak-limited |
 | `microphone_buffer_ms` | microphone jitter buffer, 16–512 ms |
 | `monitor_sample_hz` | monitor sample rate, 20 / 50 / 100 / 200 |
@@ -136,7 +145,7 @@ Start OpenDS before launching the game. Games usually probe the controller type 
 
 **Rumble but no sound**
 
-The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. Make sure `audio=1`.
+The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. `speaker_volume_percent` scales on top of that: 100% leaves it alone, up to 200% boosts it, 0 mutes. Make sure `audio=1`.
 
 **Audio stutters**
 
