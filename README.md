@@ -104,6 +104,7 @@ haptics_gain=10
 | `audio` | speaker audio toggle |
 | `haptics_gain` | haptic intensity, 10–20 |
 | `speaker_volume_percent` | speaker volume, 0–200%, default 100%. Scales on top of whatever volume the game sets |
+| `override_game_speaker_volume` | take over the in-game speaker volume: write the percentage above directly instead of following the game's output reports. Off by default |
 | `microphone_gain_db` | microphone gain, 0–50 dB, peak-limited |
 | `microphone_buffer_ms` | microphone jitter buffer, 16–512 ms |
 | `monitor_sample_hz` | monitor sample rate, 20 / 50 / 100 / 200 |
@@ -145,7 +146,9 @@ Start OpenDS before launching the game. Games usually probe the controller type 
 
 **Rumble but no sound**
 
-The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. `speaker_volume_percent` scales on top of that: 100% leaves it alone, up to 200% boosts it, 0 mutes. Make sure `audio=1`.
+The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. `speaker_volume_percent` scales on top of that: 100% leaves it alone, up to 200% boosts it, 0 mutes.
+
+If a game's own volume setting does nothing or keeps jumping, turn on **Take over the in-game speaker volume** (`override_game_speaker_volume`): OpenDS then writes its own percentage and ignores the values the game sends. Make sure `audio=1`.
 
 **Audio stutters**
 
