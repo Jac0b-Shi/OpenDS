@@ -28,6 +28,8 @@ LICENSE        text eol=lf
 *.ico   binary
 *.zip   binary
 *.7z    binary
+assets/controllers/*.alpha   binary
+assets/controllers/*.buttons binary
 
 # 二进制文件不做语言统计
 *.png   linguist-documentation=false

@@ -650,8 +650,18 @@ pub struct BridgeController {
 }
 impl Default for BridgeController {
     fn default() -> Self {
+        let state = Arc::new(BridgeState::default());
+        if let Ok(path) = std::fs::read_to_string(Config::path().with_extension("last-controller"))
+        {
+            let edge = path
+                .to_ascii_lowercase()
+                .split(['&', '#', '\\'])
+                .any(|part| part == "pid_0df2")
+                || path.to_ascii_lowercase().contains("pid&0df2");
+            state.monitor.edge.store(edge, Ordering::Relaxed);
+        }
         Self {
-            state: Arc::new(BridgeState::default()),
+            state,
             worker: None,
         }
     }
@@ -1349,10 +1359,6 @@ fn run_session(
     audio
         .forward_pcm
         .store(cfg.audio_enabled || cfg.haptics_enabled, Ordering::Relaxed);
-    state.monitor.edge.store(
-        physical.product_id == viiper::PID_DUALSENSE_EDGE,
-        Ordering::Relaxed,
-    );
     state
         .monitor
         .microphone
@@ -1460,6 +1466,10 @@ fn run_session(
         }
     }
     state.monitor.reset();
+    state.monitor.edge.store(
+        physical.product_id == viiper::PID_DUALSENSE_EDGE,
+        Ordering::Relaxed,
+    );
     state.monitor.connection(true);
     state.monitor.battery.connect();
     state.log_message(

@@ -15,14 +15,18 @@ use std::{
     time::Instant,
 };
 use winapi::{
-    shared::{dxgiformat::DXGI_FORMAT_UNKNOWN, minwindef::*, windef::*},
+    shared::{
+        dxgiformat::{DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_UNKNOWN},
+        minwindef::*,
+        windef::*,
+    },
     um::{
         commdlg::{
             CommDlgExtendedError, GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR,
             OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
         },
         d2d1::*,
-        dcommon::{D2D1_ALPHA_MODE_UNKNOWN, D2D1_PIXEL_FORMAT},
+        dcommon::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_ALPHA_MODE_UNKNOWN, D2D1_PIXEL_FORMAT},
         dwrite::*,
         libloaderapi::GetModuleHandleW,
         unknwnbase::IUnknown,
@@ -76,8 +80,56 @@ unsafe fn choose_recording_path(owner: HWND) -> Result<Option<PathBuf>, String> 
     }
 }
 fn model_bottom(width: f32) -> f32 {
-    86. + ((width - 8.).max(1.) / 440.).min(1.65) * 300.
+    86. + controller_scale(width - 8.) * 575.
 }
+fn stick_offset(x: u8, y: u8, radius: f32) -> (f32, f32) {
+    let axis = |value: u8| {
+        let span = if value < 128 { 128. } else { 127. };
+        (f32::from(value) - 128.) / span
+    };
+    let (x, y) = (axis(x), axis(y));
+    let scale = radius / x.hypot(y).max(1.);
+    (x * scale, y * scale)
+}
+
+#[cfg(test)]
+#[test]
+fn stick_center_reaches_gate_without_crossing_it() {
+    let radius = 50.;
+    assert_eq!(stick_offset(128, 128, radius), (0., 0.));
+    assert_eq!(stick_offset(0, 128, radius), (-radius, 0.));
+    assert_eq!(stick_offset(255, 128, radius), (radius, 0.));
+    assert_eq!(stick_offset(128, 0, radius), (0., -radius));
+    assert_eq!(stick_offset(128, 255, radius), (0., radius));
+    let (x, y) = stick_offset(255, 0, radius);
+    assert!(x > 0. && y < 0.);
+    assert!((x.hypot(y) - radius).abs() < 0.001);
+    assert_eq!(stick_offset(64, 128, radius), (-25., 0.));
+}
+
+fn controller_scale(width: f32) -> f32 {
+    width.clamp(1., 720.) / 720.
+}
+
+// Adapted from daidr/dualsense-tester (MIT), design/dualsense*.svg at
+// f6e6247fd66ada9c8b63f3ba62c6d72945c0da53. See licenses/dualsense-tester.txt.
+const CONTROLLER_MASKS: [(&[u8], u32); 2] = [
+    (include_bytes!("../assets/controllers/dualsense.alpha"), 575),
+    (
+        include_bytes!("../assets/controllers/dualsenseEdge.alpha"),
+        569,
+    ),
+];
+const CONTROLLER_BUTTONS: [&[u8]; 2] = [
+    include_bytes!("../assets/controllers/dualsense.buttons"),
+    include_bytes!("../assets/controllers/dualsenseEdge.buttons"),
+];
+
+struct ControllerLayer {
+    bitmap: Com<ID2D1Bitmap>,
+    bounds: D2D1_RECT_F,
+}
+
 struct Com<T>(*mut T);
 impl<T> Com<T> {
     fn empty() -> Self {
@@ -129,6 +181,9 @@ fn orange_color() -> D2D1_COLOR_F {
     palette_color(crate::appearance::palette().forwarded)
 }
 
+const TRIGGER_LABEL: u8 = 3;
+const TRIGGER_VALUE: u8 = 4;
+
 struct Renderer {
     factory: Com<ID2D1Factory>,
     target: Com<ID2D1RenderTarget>,
@@ -137,7 +192,12 @@ struct Renderer {
     body: Com<IDWriteTextFormat>,
     small: Com<IDWriteTextFormat>,
     title: Com<IDWriteTextFormat>,
-    paths: RefCell<Vec<((u32, u32), Com<ID2D1PathGeometry>)>>,
+    trigger_label: Com<IDWriteTextFormat>,
+    trigger_value: Com<IDWriteTextFormat>,
+    trigger_digits: Com<IDWriteTypography>,
+    stick_crosshair: Com<ID2D1StrokeStyle>,
+    controller_masks: [Com<ID2D1Bitmap>; 2],
+    controller_buttons: [Vec<ControllerLayer>; 2],
     text_sizes: RefCell<std::collections::HashMap<String, (u32, u32)>>,
     layouts: RefCell<std::collections::HashMap<(String, u8, u32, u32), Com<IDWriteTextLayout>>>,
 }
@@ -192,12 +252,12 @@ impl Renderer {
     ) -> Result<Self, String> {
         let mut brush = Com::empty();
         hr((*target.0).CreateSolidColorBrush(&ink_color(), null(), brush.out()))?;
-        let make = |size| -> Result<Com<IDWriteTextFormat>, String> {
+        let make = |size, weight| -> Result<Com<IDWriteTextFormat>, String> {
             let mut f = Com::empty();
             hr((*dw.0).CreateTextFormat(
                 wide(crate::gui_theme::font_family()).as_ptr(),
                 null_mut(),
-                DWRITE_FONT_WEIGHT_NORMAL,
+                weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -206,9 +266,87 @@ impl Renderer {
             ))?;
             Ok(f)
         };
-        let body = make(13.0)?;
-        let small = make(11.0)?;
-        let title = make(16.0)?;
+        let body = make(13., DWRITE_FONT_WEIGHT_NORMAL)?;
+        let small = make(11., DWRITE_FONT_WEIGHT_NORMAL)?;
+        let title = make(16., DWRITE_FONT_WEIGHT_NORMAL)?;
+        let trigger_label = make(17., DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let trigger_value = make(19., DWRITE_FONT_WEIGHT_NORMAL)?;
+        for format in [&trigger_label, &trigger_value] {
+            hr((*format.0).SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER))?;
+            hr((*format.0).SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER))?;
+            hr((*format.0).SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP))?;
+        }
+        let mut trigger_digits: Com<IDWriteTypography> = Com::empty();
+        hr((*dw.0).CreateTypography(trigger_digits.out()))?;
+        hr((*trigger_digits.0).AddFontFeature(DWRITE_FONT_FEATURE {
+            nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+            parameter: 1,
+        }))?;
+        let controller_bitmap = |mask: &[u8], width, height| -> Result<Com<ID2D1Bitmap>, String> {
+            let mut bitmap = Com::empty();
+            let properties = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            };
+            hr((*target.0).CreateBitmap(
+                D2D1_SIZE_U { width, height },
+                mask.as_ptr().cast(),
+                width,
+                &properties,
+                bitmap.out(),
+            ))?;
+            Ok(bitmap)
+        };
+        let controller_masks = [
+            controller_bitmap(CONTROLLER_MASKS[0].0, 720, CONTROLLER_MASKS[0].1)?,
+            controller_bitmap(CONTROLLER_MASKS[1].0, 720, CONTROLLER_MASKS[1].1)?,
+        ];
+        let button_layers = |mut atlas: &[u8]| -> Result<Vec<ControllerLayer>, String> {
+            let mut layers = Vec::new();
+            while !atlas.is_empty() {
+                // Each sequence entry has a little-endian x, y, width and height.
+                let value = |i| u16::from_le_bytes([atlas[i], atlas[i + 1]]) as u32;
+                let (x, y, w, h) = (value(0), value(2), value(4), value(6));
+                let (mask, rest) = atlas[8..].split_at((w * h) as usize);
+                layers.push(ControllerLayer {
+                    bitmap: controller_bitmap(mask, w, h)?,
+                    bounds: D2D1_RECT_F {
+                        left: x as f32,
+                        top: y as f32,
+                        right: (x + w) as f32,
+                        bottom: (y + h) as f32,
+                    },
+                });
+                atlas = rest;
+            }
+            Ok(layers)
+        };
+        let controller_buttons = [
+            button_layers(CONTROLLER_BUTTONS[0])?,
+            button_layers(CONTROLLER_BUTTONS[1])?,
+        ];
+        let mut stick_crosshair = Com::empty();
+        let crosshair_style = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_FLAT,
+            endCap: D2D1_CAP_STYLE_FLAT,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            lineJoin: D2D1_LINE_JOIN_MITER,
+            miterLimit: 1.,
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            dashOffset: 0.,
+        };
+        // Direct2D expresses the dash and gap in multiples of the 0.8 DIP stroke.
+        let dashes = [2. / 0.8, 2. / 0.8];
+        hr((*factory.0).CreateStrokeStyle(
+            &crosshair_style,
+            dashes.as_ptr(),
+            dashes.len() as u32,
+            stick_crosshair.out(),
+        ))?;
         Ok(Self {
             factory,
             target,
@@ -217,7 +355,12 @@ impl Renderer {
             body,
             small,
             title,
-            paths: RefCell::new(Vec::new()),
+            trigger_label,
+            trigger_value,
+            trigger_digits,
+            stick_crosshair,
+            controller_masks,
+            controller_buttons,
             text_sizes: RefCell::new(std::collections::HashMap::new()),
             layouts: RefCell::new(std::collections::HashMap::new()),
         })
@@ -241,6 +384,8 @@ impl Renderer {
         let f = match size {
             0 => self.small.0,
             2 => self.title.0,
+            TRIGGER_LABEL => self.trigger_label.0,
+            TRIGGER_VALUE => self.trigger_value.0,
             _ => self.body.0,
         };
         let mut layout = Com::empty();
@@ -248,6 +393,15 @@ impl Renderer {
             < 0
         {
             return;
+        }
+        if size == TRIGGER_VALUE {
+            (*layout.0).SetTypography(
+                self.trigger_digits.0,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: (t.len() - 1) as u32,
+                },
+            );
         }
         let mut font_size = (*f).GetFontSize();
         for _ in 0..4 {
@@ -357,43 +511,6 @@ impl Renderer {
             self.brush.0 as _,
         );
     }
-    unsafe fn path(&self, origin: (f32, f32), segments: &[[f32; 6]], c: D2D1_COLOR_F) {
-        let key = (origin.0.to_bits(), origin.1.to_bits());
-        let mut paths = self.paths.borrow_mut();
-        if let Some((_, p)) = paths.iter().find(|(k, _)| *k == key) {
-            (*self.brush.0).SetColor(&c);
-            (*self.target.0).FillGeometry(p.0 as _, self.brush.0 as _, null_mut());
-            return;
-        }
-        let mut p: Com<ID2D1PathGeometry> = Com::empty();
-        if (*self.factory.0).CreatePathGeometry(p.out()) < 0 {
-            return;
-        }
-        let mut sink: Com<ID2D1GeometrySink> = Com::empty();
-        if (*p.0).Open(sink.out()) < 0 {
-            return;
-        }
-        (*sink.0).BeginFigure(
-            D2D1_POINT_2F {
-                x: origin.0,
-                y: origin.1,
-            },
-            D2D1_FIGURE_BEGIN_FILLED,
-        );
-        for s in segments {
-            (*sink.0).AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: D2D1_POINT_2F { x: s[0], y: s[1] },
-                point2: D2D1_POINT_2F { x: s[2], y: s[3] },
-                point3: D2D1_POINT_2F { x: s[4], y: s[5] },
-            });
-        }
-        (*sink.0).EndFigure(D2D1_FIGURE_END_CLOSED);
-        if (*sink.0).Close() >= 0 {
-            (*self.brush.0).SetColor(&c);
-            (*self.target.0).FillGeometry(p.0 as _, self.brush.0 as _, null_mut());
-            paths.push((key, p));
-        }
-    }
     unsafe fn controller(
         &self,
         x: f32,
@@ -403,212 +520,230 @@ impl Renderer {
         press: [u8; 3],
         edge: bool,
     ) {
-        let scale = (w / 440.0).min(1.65);
-        let mut mat: D2D1_MATRIX_3X2_F = std::mem::zeroed();
-        mat.matrix = [[scale, 0.0], [0.0, scale], [x, y]];
-        (*self.target.0).SetTransform(&mat);
-        self.path(
-            (80., 80.),
-            &[
-                [45., 85., 25., 180., 42., 240.],
-                [60., 282., 92., 220., 125., 200.],
-                [155., 187., 285., 187., 315., 200.],
-                [348., 220., 380., 282., 398., 240.],
-                [415., 180., 395., 85., 360., 80.],
-                [340., 45., 300., 35., 270., 44.],
-                [245., 48., 195., 48., 170., 44.],
-                [140., 35., 100., 45., 80., 80.],
-            ],
-            color(0.12, 0.15, 0.21),
+        let scale = controller_scale(w);
+        let x = x + (w - 720. * scale) / 2.;
+        let mut transform = identity();
+        transform.matrix = [[scale, 0.], [0., scale], [x, y]];
+        (*self.target.0).SetTransform(&transform);
+
+        let model = usize::from(edge);
+        let rect = D2D1_RECT_F {
+            left: 0.,
+            top: 0.,
+            right: 720.,
+            bottom: CONTROLLER_MASKS[model].1 as f32,
+        };
+        (*self.brush.0).SetColor(&ink_color());
+        let antialias = (*self.target.0).GetAntialiasMode();
+        (*self.target.0).SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        (*self.target.0).FillOpacityMask(
+            self.controller_masks[model].0,
+            self.brush.0.cast(),
+            D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+            &rect,
+            null(),
         );
-        self.path(
-            (75., 86.),
-            &[
-                [74., 55., 135., 42., 169., 52.],
-                [198., 58., 242., 58., 271., 52.],
-                [305., 42., 366., 55., 365., 86.],
-                [389., 114., 400., 207., 384., 228.],
-                [375., 242., 347., 195., 325., 180.],
-                [285., 159., 155., 159., 115., 180.],
-                [93., 195., 65., 242., 56., 228.],
-                [40., 207., 51., 114., 75., 86.],
-            ],
-            color(0.89, 0.92, 0.96),
-        );
-        self.rect(151., 64., 138., 73., 12., color(0.14, 0.17, 0.23));
-        self.rect(
-            157.,
-            69.,
-            126.,
-            58.,
-            9.,
-            if s.buttons2 & 2 != 0 {
-                blue_color()
-            } else {
-                color(0.21, 0.25, 0.32)
-            },
-        );
-        self.line((155., 63.), (285., 63.), 3., color(0.23, 0.56, 1.0));
-        for t in [s.touch1, s.touch2] {
-            if t.active {
-                self.ellipse(
-                    160. + t.x.min(1919) as f32 / 1919. * 120.,
-                    72. + t.y.min(1079) as f32 / 1079. * 50.,
-                    5.,
-                    color(0.43, 0.84, 1.0),
-                );
-            }
-        }
+
         let b0 = s.buttons0 | press[0];
         let b1 = s.buttons1 | press[1];
         let b2 = s.buttons2 | press[2];
-        let button = |x: f32, y: f32, label: &str, on: bool, r: f32| {
-            self.ellipse(x, y + 2., r, color(0.06, 0.08, 0.12));
-            self.ellipse(
-                x,
-                y,
-                r,
-                if on {
-                    blue_color()
-                } else {
-                    color(0.20, 0.24, 0.30)
-                },
-            );
-            self.text(
-                x - r + 5.,
-                y - 10.,
-                r * 2.,
-                24.,
-                label,
-                1,
-                color(0.96, 0.97, 1.),
+        let dpad = crate::monitor::dpad_bits(s.buttons0) | (press[0] & 15);
+        let pressed = blue_color();
+        let layers = &self.controller_buttons[model];
+        let draw = |index: usize, strength: f32, shift: f32| {
+            if strength <= 0. {
+                return;
+            }
+            let layer = &layers[index];
+            let mut bounds = layer.bounds;
+            bounds.top += shift;
+            bounds.bottom += shift;
+            let mut color = pressed;
+            color.a *= strength;
+            (*self.brush.0).SetColor(&color);
+            (*self.target.0).FillOpacityMask(
+                layer.bitmap.0,
+                self.brush.0.cast(),
+                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                &bounds,
+                null(),
             );
         };
-        button(325., 91., "△", b0 & 128 != 0, 15.);
-        button(348., 115., "○", b0 & 64 != 0, 15.);
-        button(325., 139., "×", b0 & 32 != 0, 15.);
-        button(302., 115., "□", b0 & 16 != 0, 15.);
-        let d = crate::monitor::dpad_bits(s.buttons0) | (press[0] & 15);
-        let up = d & 1 != 0;
-        let right = d & 2 != 0;
-        let down = d & 4 != 0;
-        let left = d & 8 != 0;
-        for (xx, yy, label, on) in [
-            (100., 91., "↑", up),
-            (123., 115., "→", right),
-            (100., 139., "↓", down),
-            (77., 115., "←", left),
-        ] {
-            button(xx, yy, label, on, 13.);
-        }
-        for (xx, lx, ly, mask) in [(165., s.lx, s.ly, 64), (275., s.rx, s.ry, 128)] {
-            self.ellipse(xx, 170., 26., color(0.08, 0.10, 0.15));
-            self.ellipse(xx, 170., 23., color(0.23, 0.27, 0.34));
-            self.ellipse(
-                xx + (lx as f32 - 128.) / 128. * 12.,
-                170. + (ly as f32 - 128.) / 128. * 12.,
-                17.,
-                if b1 & mask != 0 {
-                    blue_color()
-                } else {
-                    color(0.12, 0.15, 0.21)
-                },
-            );
-        }
-        button(220., 171., "PS", b2 & 1 != 0, 13.);
-        self.rect(
-            209.,
-            196.,
-            22.,
-            7.,
-            3.,
-            if b2 & 4 != 0 {
-                orange_color()
-            } else {
-                color(0.32, 0.38, 0.45)
-            },
-        );
-        self.text(
-            202.,
-            207.,
-            50.,
-            20.,
-            crate::tr!(monitor_view_muted),
-            0,
-            muted_color(),
-        );
-        button(137., 83., "C", b1 & 16 != 0, 9.);
-        button(301., 75., "≡", b1 & 32 != 0, 9.);
-        for (xx, label, val, mask) in [(66., "L", s.l2, 1u8), (301., "R", s.r2, 2u8)] {
-            self.rect(
-                xx,
-                20.,
-                72.,
-                15.,
-                5.,
-                if b1 & mask != 0 {
-                    blue_color()
-                } else {
-                    color(0.21, 0.25, 0.32)
-                },
-            );
-            self.text(
-                xx + 21.,
-                18.,
-                50.,
-                20.,
-                &format!("{label}1"),
-                0,
-                color(1., 1., 1.),
-            );
-            self.rect(xx, 0., 72., 13., 4., color(0.8, 0.83, 0.88));
-            self.rect(xx, 0., 72. * val as f32 / 255., 13., 4., blue_color());
-            (*self.target.0).SetTransform(&identity());
-            self.text(
-                x + xx * scale,
-                y - 21. * scale,
-                80. * scale,
-                20.,
-                &format!("{label}2 {:3}%", val as u32 * 100 / 255),
-                0,
-                muted_color(),
-            );
-            (*self.target.0).SetTransform(&mat);
-        }
-        if edge {
-            for (i, (label, mask)) in [
-                ("Fn L", 16),
-                ("Fn R", 32),
-                (crate::tr!(monitor_view_touch_l), 64),
-                (crate::tr!(monitor_view_touch_r), 128),
-            ]
-            .iter()
-            .enumerate()
-            {
-                self.rect(
-                    40. + i as f32 * 95.,
-                    263.,
-                    88.,
-                    27.,
-                    6.,
-                    if b2 & mask != 0 {
-                        blue_color()
-                    } else {
-                        color(0.91, 0.93, 0.97)
-                    },
-                );
-                (*self.target.0).SetTransform(&identity());
-                self.text(
-                    x + (47. + i as f32 * 95.) * scale,
-                    y + 266. * scale,
-                    85. * scale,
-                    22.,
-                    label,
-                    0,
-                    ink_color(),
-                );
-                (*self.target.0).SetTransform(&mat);
+        let digital = |i, active| {
+            if active {
+                draw(i, 0.60, 0.);
             }
+        };
+        for i in 0..4 {
+            digital(i, b0 & (0x80 >> i) != 0);
+            digital(i + 4, dpad & (1 << i) != 0);
+        }
+        for (i, mask) in [(8, 16), (9, 32), (10, 1), (11, 2)] {
+            digital(i, b1 & mask != 0);
+        }
+        let trigger_fill = 0.22;
+        draw(12, trigger_fill * f32::from(s.l2) / 255., 0.);
+        draw(13, trigger_fill * f32::from(s.r2) / 255., 0.);
+        digital(14, b2 & 4 != 0);
+        digital(15, b2 & 2 != 0);
+        if edge {
+            for (i, mask) in [(16, 16), (17, 32), (18, 64), (19, 128)] {
+                digital(i, b2 & mask != 0);
+            }
+        }
+        let ps = &layers[if edge { 20 } else { 16 }];
+        let ps_color = if b2 & 1 != 0 {
+            blue_color()
+        } else {
+            ink_color()
+        };
+        (*self.brush.0).SetColor(&ps_color);
+        (*self.target.0).FillOpacityMask(
+            ps.bitmap.0,
+            self.brush.0.cast(),
+            D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+            &ps.bounds,
+            null(),
+        );
+        (*self.target.0).SetAntialiasMode(antialias);
+        if edge {
+            let mut groove = color(15. / 255., 23. / 255., 42. / 255.);
+            groove.a = 0.06;
+            let outline = color(148. / 255., 163. / 255., 184. / 255.);
+            let thumb = color(59. / 255., 130. / 255., 246. / 255.);
+            for (i, x) in [11., 681.].into_iter().enumerate() {
+                let frame = D2D1_ROUNDED_RECT {
+                    rect: D2D1_RECT_F {
+                        left: x,
+                        top: 140.,
+                        right: x + 28.,
+                        bottom: 208.,
+                    },
+                    radiusX: 14.,
+                    radiusY: 14.,
+                };
+                (*self.brush.0).SetColor(&outline);
+                (*self.target.0).DrawRoundedRectangle(
+                    &frame,
+                    self.brush.0.cast(),
+                    1. / scale,
+                    null_mut(),
+                );
+                let track = D2D1_ROUNDED_RECT {
+                    rect: D2D1_RECT_F {
+                        left: x + 5.,
+                        top: 145.,
+                        right: x + 23.,
+                        bottom: 203.,
+                    },
+                    radiusX: 9.,
+                    radiusY: 9.,
+                };
+                (*self.brush.0).SetColor(&groove);
+                (*self.target.0).FillRoundedRectangle(&track, self.brush.0.cast());
+                (*self.brush.0).SetColor(&outline);
+                (*self.target.0).DrawRoundedRectangle(
+                    &track,
+                    self.brush.0.cast(),
+                    1. / scale,
+                    null_mut(),
+                );
+                if let Some(level @ 0..=2) = s.edge_trigger_stops.map(|stops| stops[i]) {
+                    self.rect(x + 8., 149. + f32::from(level) * 14., 12., 22., 6., thumb);
+                }
+            }
+        }
+        let (sticks, touch, triggers) = if edge {
+            (
+                [(256., 320.), (463., 320.)],
+                [248., 135., 222., 102.],
+                [(154., 40.), (565., 40.)],
+            )
+        } else {
+            (
+                [(227., 341.), (493., 341.)],
+                [226., 114., 268., 126.],
+                [(126., 25.), (595., 25.)],
+            )
+        };
+        let [left, top, width, height] = touch;
+        for t in [s.touch1, s.touch2].into_iter().filter(|t| t.active) {
+            self.ellipse(
+                left + t.x.min(1919) as f32 / 1919. * width,
+                top + t.y.min(1079) as f32 / 1079. * height,
+                9.,
+                blue_color(),
+            );
+        }
+        for (i, (lx, ly, mask)) in [(s.lx, s.ly, 64), (s.rx, s.ry, 128)]
+            .into_iter()
+            .enumerate()
+        {
+            let (sx, sy) = sticks[i];
+            let gate_radius = if edge { 49. } else { 56. };
+            let ellipse = |x, y, radius| D2D1_ELLIPSE {
+                point: D2D1_POINT_2F { x, y },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let gate = ellipse(sx, sy, gate_radius);
+            let outline = color(203. / 255., 213. / 255., 225. / 255.);
+            (*self.brush.0).SetColor(&outline);
+            (*self.target.0).DrawEllipse(&gate, self.brush.0.cast(), 1. / scale, null_mut());
+
+            let mut guide = color(148. / 255., 163. / 255., 184. / 255.);
+            guide.a = 0.35;
+            (*self.brush.0).SetColor(&guide);
+            for ((x1, y1), (x2, y2)) in [
+                ((sx - gate_radius, sy), (sx + gate_radius, sy)),
+                ((sx, sy - gate_radius), (sx, sy + gate_radius)),
+            ] {
+                (*self.target.0).DrawLine(
+                    D2D1_POINT_2F { x: x1, y: y1 },
+                    D2D1_POINT_2F { x: x2, y: y2 },
+                    self.brush.0.cast(),
+                    0.8 / scale,
+                    self.stick_crosshair.0,
+                );
+            }
+
+            let (dx, dy) = stick_offset(lx, ly, gate_radius);
+            let (x, y) = (sx + dx, sy + dy);
+            let cap = ellipse(x, y, gate_radius * 0.68);
+            let slate = color(100. / 255., 116. / 255., 139. / 255.);
+            let signal = color(59. / 255., 130. / 255., 246. / 255.);
+            let clicked = b1 & mask != 0;
+            let rim = if clicked { signal } else { slate };
+            let mut fill = rim;
+            fill.a = if clicked { 0.46 } else { 0.06 };
+            (*self.brush.0).SetColor(&fill);
+            (*self.target.0).FillEllipse(&cap, self.brush.0.cast());
+            (*self.brush.0).SetColor(&rim);
+            (*self.target.0).DrawEllipse(&cap, self.brush.0.cast(), 1.2 / scale, null_mut());
+            self.ellipse(x, y, 1.1 / scale, signal);
+        }
+        let light = crate::appearance::palette().kind == crate::appearance::Kind::Light;
+        let label_color = if light {
+            color(100. / 255., 116. / 255., 139. / 255.)
+        } else {
+            muted_color()
+        };
+        let value_color = if light {
+            color(30. / 255., 41. / 255., 59. / 255.)
+        } else {
+            ink_color()
+        };
+        for ((tx, top), (label, value)) in triggers.into_iter().zip([("L2", s.l2), ("R2", s.r2)]) {
+            self.text(tx - 26., top, 52., 23., label, TRIGGER_LABEL, label_color);
+            self.text(
+                tx - 27.,
+                top + 22.,
+                54.,
+                24.,
+                &format!("{}%", u32::from(value) * 100 / 255),
+                TRIGGER_VALUE,
+                value_color,
+            );
         }
         (*self.target.0).SetTransform(&identity());
     }

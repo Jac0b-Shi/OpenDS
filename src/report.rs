@@ -165,6 +165,7 @@ impl<'a> InputReportRef<'a> {
             touch1: TouchPoint::from_bytes(&d[base + 32..base + 36]),
             touch2: TouchPoint::from_bytes(&d[base + 36..base + 40]),
             device_timestamp: u32_at(48),
+            edge_trigger_stops: Some([(at(49) >> 4) & 3, at(49) >> 6]),
             battery_level: at(52) & 0x0F,
             battery_status: at(52) >> 4,
             connection: at(53),
@@ -238,6 +239,8 @@ pub struct ParsedState {
     /// 扳机模拟量，0..255。
     pub l2: u8,
     pub r2: u8,
+    /// Edge 左右扳机止动器编码。仅在实体型号为 Edge 时使用。
+    pub edge_trigger_stops: Option<[u8; 2]>,
     /// 计数器/时间戳，每帧递增。
     pub seq: u8,
     /// 面键 + 方向键（低 4 位）。
@@ -747,6 +750,33 @@ mod tests {
     }
 
     /// 完整负载解析：合成一帧 78 字节蓝牙报告，逐字段校验。
+    #[test]
+    fn edge_trigger_stops_survive_bluetooth_to_usb_conversion() {
+        let mut bluetooth = [0; 78];
+        bluetooth[0] = 0x31;
+        bluetooth[51] = (2 << 4) | (1 << 6);
+        let report = InputReportRef::new(&bluetooth).unwrap();
+        assert_eq!(report.parse().unwrap().edge_trigger_stops, Some([2, 1]));
+        let usb = report.usb_payload().unwrap();
+        assert_eq!(
+            InputReportRef::new(&usb)
+                .unwrap()
+                .parse()
+                .unwrap()
+                .edge_trigger_stops,
+            Some([2, 1])
+        );
+
+        let mut compat = [0; 10];
+        compat[0] = 1;
+        let report = InputReportRef {
+            mode: Mode::Bluetooth,
+            report_id: 1,
+            data: &compat,
+        };
+        assert_eq!(report.parse().unwrap().edge_trigger_stops, None);
+    }
+
     #[test]
     fn parse_full_payload_bluetooth() {
         let mut rpt = vec![0u8; 78];
