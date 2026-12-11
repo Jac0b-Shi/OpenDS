@@ -699,7 +699,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 	lastInResp := map[uint32][]byte{}
 
 	// One frame clock per isochronous endpoint, shared by concurrent URBs.
-	var isocPacers sync.Map // uint32 (ep) -> *isocPacer
+	isocPacers := make(map[uint8]*isocPacer)
 
 	var outPayloadScratch []byte
 
@@ -791,7 +791,12 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		// endpoints. Other endpoints may carry arbitrary values in the
 		// number_of_packets field (usbip-win2 sends 0xFFFFFFFF on control
 		// traffic); the field must be ignored there to stay in sync.
-		if !isIsochronousEndpoint(dev.GetDescriptor(), ep, dir) {
+		isoAddr := uint8(ep)
+		if dir == usbip.DirIn {
+			isoAddr |= 0x80
+		}
+		isoInterval := isochronousEndpointInterval(dev.GetDescriptor(), isoAddr)
+		if isoInterval == 0 {
 			nPkts = 0
 		} else if nPkts > maxIsoPackets {
 			return fmt.Errorf("isoc packet count %d exceeds limit %d (seq=%d)", nPkts, maxIsoPackets, seq)
@@ -821,7 +826,14 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 			}
 		}
 
-		isoc := isIsochronousEndpoint(dev.GetDescriptor(), ep, dir)
+		var pacer *isocPacer
+		if nPkts > 0 {
+			pacer = isocPacers[isoAddr]
+			if pacer == nil {
+				pacer = &isocPacer{interval: isoInterval}
+				isocPacers[isoAddr] = pacer
+			}
+		}
 
 		if dir == usbip.DirIn && ep != 0 {
 			urbCtx, urbCancel := context.WithCancel(connCtx)
@@ -829,12 +841,9 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 			pending[seq] = &pendingUrb{cancel: urbCancel}
 			pendingMu.Unlock()
 			interval := endpointInterval(dev.GetDescriptor(), ep)
-			var pacer *isocPacer
 			var previous <-chan struct{}
 			var completed chan struct{}
-			if isoc && nPkts > 0 {
-				p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
-				pacer = p.(*isocPacer)
+			if pacer != nil {
 				previous = isocInTail[ep]
 				completed = make(chan struct{})
 				isocInTail[ep] = completed
@@ -860,9 +869,8 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 				var packetActuals []uint32
 				if pacer != nil {
 					packetActuals = make([]uint32, nPkts)
-					// Isochronous IN: one packet per USB frame. Each packet is a
-					// separate service opportunity, so the device is asked once
-					// per frame and the reply is held until that frame elapses.
+					// Isochronous IN asks the device for one packet per
+					// service interval and holds the reply until each elapses.
 					// This keeps the host consuming the stream at its real rate
 					// and lets a multi-packet URB carry a real frame per packet
 					// instead of one frame followed by silence.
@@ -930,9 +938,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 		// order, delivers PCM to the device at the slot start (removing a full
 		// URB-duration delay without bursting pipelined URBs into the feeder), and
 		// paces RET_SUBMIT completions to the slot end in submission order.
-		if isoc && dir == usbip.DirOut && ep != 0 && nPkts > 0 {
-			p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
-			pacer := p.(*isocPacer)
+		if pacer != nil && dir == usbip.DirOut {
 			stream, ok := isocOutStreams[ep]
 			if !ok {
 				stCtx, stCancel := context.WithCancel(connCtx)
@@ -1054,7 +1060,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
 							}
 							delete(isocOutStreams, outEp)
 						}
-						isocPacers.Delete(outEp)
+						delete(isocPacers, epDesc.BEndpointAddress)
 					}
 				}
 			}
@@ -1101,26 +1107,29 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32, packetActuals 
 	return out
 }
 
-// isIsochronousEndpoint reports whether ep (endpoint number; direction from
-// dir) is an isochronous endpoint in desc. Only isochronous transfers carry
-// packet descriptors on the wire.
-func isIsochronousEndpoint(desc *usb.Descriptor, ep uint32, dir uint32) bool {
-	if ep == 0 {
-		return false
+// isochronousEndpointInterval returns the service interval for an isochronous
+// endpoint address, or zero when the transfer has no packet descriptors.
+func isochronousEndpointInterval(desc *usb.Descriptor, addr uint8) time.Duration {
+	if addr&0x7f == 0 {
+		return 0
 	}
-	addr := uint8(ep)
-	if dir == usbip.DirIn {
-		addr |= 0x80
-	}
-	for i := range desc.Interfaces {
-		for _, epDesc := range desc.Interfaces[i].Endpoints {
-			if epDesc.BEndpointAddress != addr {
+	for _, iface := range desc.Interfaces {
+		for _, ep := range iface.Endpoints {
+			if ep.BEndpointAddress != addr || ep.BMAttributes&0x03 != 0x01 {
 				continue
 			}
-			return epDesc.BMAttributes&0x03 == 0x01
+			period := time.Millisecond
+			if desc.Device.Speed >= 3 { // high-speed or SuperSpeed
+				period = 125 * time.Microsecond
+			}
+			// Keep one service interval for incomplete descriptors.
+			if ep.BInterval >= 1 && ep.BInterval <= 16 {
+				period <<= ep.BInterval - 1
+			}
+			return period
 		}
 	}
-	return false
+	return 0
 }
 
 func endpointInterval(desc *usb.Descriptor, ep uint32) time.Duration {
@@ -1139,21 +1148,17 @@ func endpointInterval(desc *usb.Descriptor, ep uint32) time.Duration {
 	return 0
 }
 
-// usbFrameInterval is one full-speed USB frame: the isochronous service
-// interval. A device with BInterval 1 is polled once per frame, so a URB
-// carrying N packets occupies N frames.
-const usbFrameInterval = time.Millisecond
-
 // isocPacer models the USB frame clock for isochronous transfers. Without it
 // URBs complete in microseconds: the host (usbaudio.sys) then consumes
 // audio as fast as it can submit, advancing its stream position at CPU speed.
 // Anything slaved to the audio clock — video players, games — runs fast.
-// One packet of a URB belongs to one USB frame; the reply may only be sent
-// after that frame has elapsed. URBs are tracked independently, so the host
+// One packet of a URB occupies one service interval; the reply may only be
+// sent after that interval has elapsed. URBs are tracked independently, so the host
 // can pipeline several while each is still held for its own frames.
 type isocPacer struct {
-	mu   sync.Mutex
-	last time.Time
+	mu       sync.Mutex
+	last     time.Time
+	interval time.Duration
 }
 
 // reserveWindowAt claims nPackets USB frame slots relative to now, returning
@@ -1165,7 +1170,7 @@ func (p *isocPacer) reserveWindowAt(now time.Time, nPackets uint32) (time.Time, 
 	if nPackets == 0 {
 		return time.Time{}, time.Time{}
 	}
-	d := time.Duration(nPackets) * usbFrameInterval
+	d := time.Duration(nPackets) * p.interval
 	p.mu.Lock()
 	start := p.last
 	if start.IsZero() || now.After(start) {
@@ -1189,7 +1194,7 @@ func (p *isocPacer) reserveAt(now time.Time, nPackets uint32) time.Time {
 	if nPackets == 0 {
 		return time.Time{}
 	}
-	d := time.Duration(nPackets) * usbFrameInterval
+	d := time.Duration(nPackets) * p.interval
 	p.mu.Lock()
 	start := p.last
 	if start.IsZero() || now.Sub(start) >= d {
@@ -1227,7 +1232,7 @@ func waitUntil(ctx context.Context, due time.Time) bool {
 	}
 }
 
-// wait blocks until nPackets USB frames have elapsed since the previous
+// wait blocks until nPackets service intervals have elapsed since the previous
 // reservation, or until ctx is cancelled. Returns false when cancelled.
 func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
 	return waitUntil(ctx, p.reserve(nPackets))

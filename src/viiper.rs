@@ -40,6 +40,8 @@ type FnRemoveDevice = unsafe extern "C" fn(usize) -> u8;
 type FnSetRawReport = unsafe extern "C" fn(usize, *const u8, usize) -> u8;
 type FnSetOutputCallback = unsafe extern "C" fn(usize, Option<OutputCallback>) -> u8;
 type FnSetAudioCallback = unsafe extern "C" fn(usize, Option<AudioCallback>) -> u8;
+type FnSetSpeakerTestCallback = unsafe extern "C" fn(usize, Option<SpeakerTestCallback>) -> u8;
+pub type SpeakerTestCallback = extern "C" fn(usize, u8);
 type FnSetResetCallback = unsafe extern "C" fn(usize, Option<ResetCallback>) -> u8;
 type FnSetMic = unsafe extern "C" fn(usize, *const u8, usize) -> u8;
 type FnMicBuffer = unsafe extern "C" fn(usize, u32) -> u8;
@@ -147,6 +149,7 @@ struct Api {
     set_audio_callback: Option<FnSetAudioCallback>,
     set_haptics_callback: Option<FnSetAudioCallback>,
     set_reset_callback: Option<FnSetResetCallback>,
+    set_speaker_test_callback: Option<FnSetSpeakerTestCallback>,
     set_mic: Option<FnSetMic>,
     mic_buffer: Option<FnMicBuffer>,
     mic_stats: Option<FnMicStats>,
@@ -226,6 +229,8 @@ unsafe fn load_api() -> Option<Api> {
         set_audio_callback: resolve(module, "SetDualSenseAudioOutCallback")
             .map(|p| std::mem::transmute(p)),
         set_haptics_callback: resolve(module, "SetDualSenseRealtimeHapticsCallback")
+            .map(|p| std::mem::transmute(p)),
+        set_speaker_test_callback: resolve(module, "SetDualSenseSpeakerTestCallback")
             .map(|p| std::mem::transmute(p)),
         set_reset_callback: resolve(module, "SetDualSenseSpeakerResetCallback")
             .map(|p| std::mem::transmute(p)),
@@ -456,6 +461,14 @@ impl Device {
         }
     }
 
+    pub fn set_speaker_test_callback(&self, cb: SpeakerTestCallback) {
+        if let Ok(guard) = self.handle.read() {
+            if let Some(f) = self.api.set_speaker_test_callback.filter(|_| *guard != 0) {
+                unsafe { f(*guard, Some(cb)) };
+            }
+        }
+    }
+
     pub fn set_reset_callback(&self, cb: ResetCallback) -> bool {
         let Ok(guard) = self.handle.read() else {
             return false;
@@ -477,6 +490,9 @@ impl Device {
             return true;
         }
         let mut ok = true;
+        if let Some(f) = self.api.set_speaker_test_callback {
+            ok &= unsafe { f(handle, None) != 0 };
+        }
         if let Some(f) = self.api.set_output_callback {
             ok &= unsafe { f(handle, None) != 0 };
         }

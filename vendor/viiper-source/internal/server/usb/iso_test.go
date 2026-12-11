@@ -3,9 +3,9 @@ package usb
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 
 	usbdesc "github.com/DualSenseClient/VIIPER/usb"
-	"github.com/DualSenseClient/VIIPER/usbip"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,7 +73,7 @@ func mixedEndpointDescriptor() *usbdesc.Descriptor {
 			{
 				Descriptor: usbdesc.InterfaceDescriptor{BInterfaceNumber: 0x01},
 				Endpoints: []usbdesc.EndpointDescriptor{
-					{BEndpointAddress: 0x01, BMAttributes: 0x09}, // isoc OUT
+					{BEndpointAddress: 0x01, BMAttributes: 0x09, BInterval: 1}, // isoc OUT
 				},
 			},
 			{
@@ -86,11 +86,26 @@ func mixedEndpointDescriptor() *usbdesc.Descriptor {
 	}
 }
 
-func TestIsIsochronousEndpoint(t *testing.T) {
+func TestIsochronousEndpointInterval(t *testing.T) {
 	desc := mixedEndpointDescriptor()
-	assert.True(t, isIsochronousEndpoint(desc, 1, usbip.DirOut))
-	assert.False(t, isIsochronousEndpoint(desc, 4, usbip.DirIn))
-	assert.False(t, isIsochronousEndpoint(desc, 1, usbip.DirIn)) // wrong direction
-	assert.False(t, isIsochronousEndpoint(desc, 0, usbip.DirIn)) // EP0 never
-	assert.False(t, isIsochronousEndpoint(desc, 9, usbip.DirIn)) // unknown
+	desc.Device.Speed = 2
+	assert.Equal(t, time.Millisecond, isochronousEndpointInterval(desc, 0x01))
+	for _, addr := range []uint8{0x84, 0x81, 0x80, 0x89} {
+		assert.Zero(t, isochronousEndpointInterval(desc, addr))
+	}
+
+	// IN and OUT can share an endpoint number with different intervals.
+	desc.Interfaces[0].Endpoints = append(desc.Interfaces[0].Endpoints,
+		usbdesc.EndpointDescriptor{BEndpointAddress: 0x81, BMAttributes: 0x01, BInterval: 3})
+	assert.Equal(t, 4*time.Millisecond, isochronousEndpointInterval(desc, 0x81))
+	desc.Device.Speed = 3
+	assert.Equal(t, 125*time.Microsecond, isochronousEndpointInterval(desc, 0x01))
+	assert.Equal(t, 500*time.Microsecond, isochronousEndpointInterval(desc, 0x81))
+	desc.Device.Speed = 4
+	assert.Equal(t, 500*time.Microsecond, isochronousEndpointInterval(desc, 0x81))
+
+	for _, invalid := range []uint8{0, 17, 255} {
+		desc.Interfaces[0].Endpoints[0].BInterval = invalid
+		assert.Equal(t, 125*time.Microsecond, isochronousEndpointInterval(desc, 0x01))
+	}
 }

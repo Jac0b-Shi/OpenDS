@@ -773,6 +773,9 @@ extern "C" fn on_output(handle: usize, p: *const viiper::DsOutputState) {
         callback(handle, |s| s.update_output(state));
     }
 }
+extern "C" fn on_speaker_test(handle: usize, active: u8) {
+    callback(handle, |s| s.set_speaker_test(active != 0));
+}
 extern "C" fn on_audio(handle: usize, p: *const u8, len: usize) {
     if !p.is_null() {
         let mut monitor = None;
@@ -1411,6 +1414,9 @@ fn run_session(
     }
     if !session.device.set_output_callback(on_output) {
         return Err(crate::tr!(bridge_libviiper_does_not_support_output_callbacks_use).into());
+    }
+    if cfg.audio_enabled {
+        session.device.set_speaker_test_callback(on_speaker_test);
     }
     let mut audio_subscribed = cfg.audio_enabled || cfg.haptics_enabled || state.monitor.wants(0);
     if audio_subscribed {

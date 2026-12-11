@@ -135,6 +135,11 @@ static void viiper_call_ds_audio(DSAudioCallback fn, DSDeviceHandle handle, cons
 	fn(handle, pcm, length);
 }
 
+typedef void (*DSSpeakerTestCallback)(DSDeviceHandle handle, uint8_t active);
+static void viiper_call_ds_speaker_test(DSSpeakerTestCallback fn, DSDeviceHandle handle, uint8_t active) {
+	fn(handle, active);
+}
+
 typedef void (*DSSpeakerResetCallback)(DSDeviceHandle handle);
 
 static void viiper_call_ds_reset(DSSpeakerResetCallback fn, DSDeviceHandle handle) {
@@ -336,6 +341,30 @@ func SetDualSenseDeviceState(handle C.DSDeviceHandle, state C.DSDeviceState) boo
 		AccelZ:         int16(state.AccelZ),
 	}
 	dsDevice.UpdateInputState(s)
+	return true
+}
+
+//export SetDualSenseSpeakerTestCallback
+func SetDualSenseSpeakerTestCallback(handle C.DSDeviceHandle, cb C.DSSpeakerTestCallback) bool {
+	dhw, ok := cgo.Handle(handle).Value().(*deviceHandleWrapper)
+	if !ok {
+		return false
+	}
+	ds, ok := dhw.device.(*dualsense.DualSense)
+	if !ok {
+		return false
+	}
+	if cb == nil {
+		ds.SetSpeakerTestCallback(nil)
+		return true
+	}
+	ds.SetSpeakerTestCallback(func(active bool) {
+		var value C.uint8_t
+		if active {
+			value = 1
+		}
+		C.viiper_call_ds_speaker_test(cb, handle, value)
+	})
 	return true
 }
 

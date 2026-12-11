@@ -92,9 +92,9 @@ The build record excludes this notes file from the source fingerprint to
 avoid a circular dependency on the DLL hash recorded here.
 
 <!-- BUILD-INFO:BEGIN -->
-DLL SHA-256: `033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef`
+DLL SHA-256: `3bb288d536132df1ebace8857aa0b09ae35f4977ac390f3102e927412118aa25`
 
-Source SHA-256 (rules in build-info.json): `54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d`
+Source SHA-256 (rules in build-info.json): `c0520f4658657abb8b32f60f18f8d50d99b7e3a27008d6dfdbcdd2146543f990`
 
 Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 

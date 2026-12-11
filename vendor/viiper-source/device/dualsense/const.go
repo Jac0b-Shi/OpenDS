@@ -26,6 +26,8 @@ const (
 	DefaultShellColor    = ShellColorBlack
 )
 
+const ConnectStateUSB uint8 = 0x08
+
 var DefaultBuildTime = time.Date(2025, time.July, 4, 10, 10, 32, 0, time.UTC)
 
 const (

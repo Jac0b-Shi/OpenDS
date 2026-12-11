@@ -411,11 +411,24 @@ pub struct AudioSession {
     revision: AtomicU64,
     light_reset: AtomicBool,
     feedback_test: AtomicU8,
+    speaker_test_until: Mutex<Option<Instant>>,
     pub headset: AtomicBool,
     pub vibration_v2: AtomicBool,
     pub stats: Arc<AudioStats>,
 }
 impl AudioSession {
+    pub fn set_speaker_test(&self, active: bool) {
+        if let Ok(mut deadline) = self.speaker_test_until.lock() {
+            *deadline = active.then(|| Instant::now() + Duration::from_secs(3));
+        }
+    }
+
+    fn speaker_test_active(&self) -> bool {
+        self.speaker_test_until
+            .lock()
+            .is_ok_and(|deadline| deadline.is_some_and(|end| Instant::now() < end))
+    }
+
     pub fn new(blocks: usize) -> Arc<Self> {
         Arc::new(Self {
             #[cfg(test)]
@@ -435,6 +448,7 @@ impl AudioSession {
             revision: AtomicU64::new(0),
             light_reset: AtomicBool::new(false),
             feedback_test: AtomicU8::new(0),
+            speaker_test_until: Mutex::new(None),
             headset: AtomicBool::new(false),
             vibration_v2: AtomicBool::new(false),
             stats: Arc::new(AudioStats::default()),
@@ -913,6 +927,7 @@ fn spawn_with_sink<S: OutputSink>(
             let mut previous_state = [0; 47];
             #[cfg(feature = "paired-feedback-experiment")]
             let mut previous_route = audio::route::SPEAKER;
+            let mut speaker_test_phase = 0;
             while running.load(Ordering::Acquire) {
                 let woke_late = tick.elapsed().as_micros() as u64;
                 stats.wake_max_us.fetch_max(woke_late, Ordering::Relaxed);
@@ -1028,18 +1043,42 @@ fn spawn_with_sink<S: OutputSink>(
                         trim_leading,
                     );
                 }
-                let pcm = (consume
+                let has_pcm = consume
                     && (std::mem::take(&mut pending_pcm)
-                        || session.pcm.read_into(generation, &mut pcm_block)))
-                .then_some(&pcm_block[..]);
+                        || session.pcm.read_into(generation, &mut pcm_block));
+                let speaker_test = cfg.audio_enabled
+                    && !native_test
+                    && !classic_test
+                    && session.speaker_test_active();
+                let mut test_pcm_block = [0; audio::FRAMES_PER_BLOCK * 4];
+                let pcm = if speaker_test && consume {
+                    if has_pcm {
+                        test_pcm_block.copy_from_slice(&pcm_block);
+                    }
+                    for samples in test_pcm_block.chunks_exact_mut(4) {
+                        let phase = std::f32::consts::TAU * speaker_test_phase as f32 / 48.0;
+                        let sample = (phase.sin() * 1800.0) as i16;
+                        samples[..2].fill(sample);
+                        speaker_test_phase = (speaker_test_phase + 1) % 48;
+                    }
+                    Some(&test_pcm_block[..])
+                } else {
+                    has_pcm.then_some(&pcm_block[..])
+                };
                 let native = (consume
                     && (std::mem::take(&mut pending_haptics)
                         || (session.haptics.has_data_for_generation(generation)
                             && session.haptics.read_into(generation, &mut haptic_block))))
                 .then_some(&haptic_block[..]);
                 let has_data = pcm.is_some() || native.is_some();
-                let (mut state, route) =
+                let (mut state, mut route) =
                     audio_state(&game, &cfg, session.headset.load(Ordering::Relaxed));
+                if speaker_test {
+                    route = audio::route::SPEAKER;
+                    state[7] = (state[7] & !0x30) | 0x30;
+                    state[5] =
+                        ((85 * u16::from(cfg.speaker_volume_percent.min(100)) + 50) / 100) as u8;
+                }
                 if let Some(m) = session.monitor.get() {
                     m.route.store(route as u32, Ordering::Relaxed);
                     m.volume.store(state[5] as u32, Ordering::Relaxed);
@@ -1128,12 +1167,12 @@ fn spawn_with_sink<S: OutputSink>(
                                 warmup = 8;
                             }
                             if consume {
-                                pending_pcm = warmup > 0 && pcm.is_some();
+                                pending_pcm = warmup > 0 && has_pcm;
                                 pending_haptics = warmup > 0 && native.is_some();
                             }
                         } else if consume {
                             // The payload has not been sent yet. Retry priming with the same first block.
-                            pending_pcm = pcm.is_some();
+                            pending_pcm = has_pcm;
                             pending_haptics = native.is_some();
                         }
                     }

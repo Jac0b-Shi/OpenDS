@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_commit": "25515e1ef405f189b73d5e2707a4fbb0798e9110",
-  "source_sha256": "54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d",
+  "source_sha256": "c0520f4658657abb8b32f60f18f8d50d99b7e3a27008d6dfdbcdd2146543f990",
   "source_hash_rules": "SHA256 of sorted UTF-8 lines: file SHA256, two spaces, relative path, LF. UTF-8 text without NUL has CRLF normalized to LF; OPENDS-PATCH.md is excluded to avoid a hash cycle.",
   "go_version": "go version go1.27.3 windows/amd64",
   "c_compiler": "gcc.exe (GCC) 16.2.0",
@@ -19,6 +19,6 @@
     "libVIIPER.dll",
     "./lib/viiper"
   ],
-  "dll_sha256": "033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef",
+  "dll_sha256": "3bb288d536132df1ebace8857aa0b09ae35f4977ac390f3102e927412118aa25",
   "independent_rebuild_matched": true
 }

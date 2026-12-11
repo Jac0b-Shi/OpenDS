@@ -23,6 +23,9 @@ type DualSense struct {
 	inputState *InputState
 	metaState  *MetaState
 
+	speakerTestPrepared bool
+	speakerTestCallback func(bool)
+
 	outputFunc func(OutputState)
 	descriptor usb.Descriptor
 
@@ -33,9 +36,14 @@ type DualSense struct {
 	edgeHandshake    [63]byte
 	hasEdgeHandshake bool
 
-	seqCounter    uint8
 	timestampBase time.Time
 	edge          bool
+
+	// Synthesized input state, guarded by mtx.
+	seqCounter          uint8
+	touchWasActive      [2]bool
+	fallbackTouchIDs    [2]uint8
+	nextFallbackTouchID uint8
 
 	// Raw input passthrough (see raw.go): exact 64B USB report served
 	// verbatim while set; nil means synthesize. Immutable snapshots, so
@@ -316,7 +324,9 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
 		if newMeta.BatteryVoltage != 0 {
 			metaState.BatteryVoltage = newMeta.BatteryVoltage
 		}
-		metaState.ShellColor = newMeta.ShellColor
+		if newMeta.ShellColor != "" {
+			metaState.ShellColor = newMeta.ShellColor
+		}
 	}
 
 	devDesc := baseDeviceDescriptor()
@@ -590,6 +600,7 @@ func (d *DualSense) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex,
 			case reportType == reportTypeFeature && reportID == featureIDCommand && len(data) >= 3:
 				d.subcommand[0] = data[1]
 				d.subcommand[1] = data[2]
+				d.handleSpeakerTestCommand(data[1:])
 				return nil, true
 			case reportType == reportTypeFeature && reportID == featureIDEdgeHandshake && len(data) >= 64:
 				// Edge profile handshake: verbatim echo of the 0x20
@@ -998,9 +1009,8 @@ func (d *DualSense) noteOutputMuteLight(fb OutputState) {
 // Deliberately left zero (need a real-hardware capture to fill correctly,
 // not sample constants): b[11:16] touch timestamps, b[41:48] trigger
 // effect state echo, b[49] reserved marker (kept at the historical 0x10),
-// b[50:52], b[54] except the mute-light bit (bit 0 headset-plugged and
-// bits 1,3-7 stay zero: controller-side knowledge with no feeder
-// channel), b[55:63] audio/headset flags and reserved tail.
+// b[50:52], b[54] except the USB connection and mute-light bits,
+// and b[55:63] audio/headset flags and reserved tail.
 func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
 	b := make([]byte, InputReportSize)
 
@@ -1014,8 +1024,12 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
 	b[5] = s.L2
 	b[6] = s.R2
 
+	d.mtx.Lock()
 	d.seqCounter++
 	b[7] = d.seqCounter
+	contacts := d.touchContactBytes(s)
+	led := d.muteLED
+	d.mtx.Unlock()
 
 	usbDPad := uint8(DPadUSBNeutral)
 	switch {
@@ -1056,34 +1070,69 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
 	// i.e. -4C), and hid-playstation reads the same offset as Celsius.
 	b[32] = byte(int8(min(max(math.Round(m.TemperatureCelsius), -128), 127)))
 
-	// Contact bytes carry the feeder-supplied tracking IDs verbatim (real
-	// controller IDs preserved end-to-end); feeders that do not track
-	// send zero.
-	touch1 := s.Touch1Tracking & 0x7F
-	if !s.Touch1Active {
-		touch1 |= TouchInactiveMask
-	}
-	b[33] = touch1
+	b[33] = contacts[0]
 	encodeTouchCoords(b[34:37], s.Touch1X, s.Touch1Y)
-
-	touch2 := s.Touch2Tracking & 0x7F
-	if !s.Touch2Active {
-		touch2 |= TouchInactiveMask
-	}
-	b[37] = touch2
+	b[37] = contacts[1]
 	encodeTouchCoords(b[38:41], s.Touch2X, s.Touch2Y)
 
 	b[49] = 0x10
 	b[53] = m.BatteryStatus
+	b[54] = ConnectStateUSB
 
 	// b[54] bit 2 echoes the host-driven mute LED (synthesized from the
 	// last output report; the dongle forwards the controller bit).
-	d.mtx.Lock()
-	led := d.muteLED
-	d.mtx.Unlock()
 	if led {
 		b[54] |= 0x04
 	}
 
 	return b
+}
+
+// touchContactBytes keeps feeder IDs and supplies a fallback when two active
+// contacts default to zero. The caller holds d.mtx.
+func (d *DualSense) touchContactBytes(s *InputState) [2]uint8 {
+	contacts := [2]uint8{s.Touch1Tracking & 0x7f, s.Touch2Tracking & 0x7f}
+	active := [2]bool{s.Touch1Active, s.Touch2Active}
+	for i, id := range contacts {
+		if id == 0 {
+			contacts[i] = d.fallbackTouchIDs[i]
+		} else {
+			d.fallbackTouchIDs[i] = 0
+		}
+	}
+
+	if active[0] && active[1] && contacts[0] == contacts[1] {
+		switch {
+		case d.fallbackTouchIDs[0] != 0:
+			d.assignFallbackTouchID(&contacts, 0)
+		case d.fallbackTouchIDs[1] != 0:
+			d.assignFallbackTouchID(&contacts, 1)
+		case contacts[0] == 0:
+			// Leave the already active contact alone. If both just
+			// arrived, the second slot takes the fallback.
+			slot := 1
+			if d.touchWasActive[1] && !d.touchWasActive[0] {
+				slot = 0
+			}
+			d.assignFallbackTouchID(&contacts, slot)
+		}
+	}
+
+	for i, isActive := range active {
+		if !isActive {
+			contacts[i] |= TouchInactiveMask
+			d.fallbackTouchIDs[i] = 0
+		}
+	}
+	d.touchWasActive = active
+	return contacts
+}
+
+func (d *DualSense) assignFallbackTouchID(contacts *[2]uint8, slot int) {
+	d.nextFallbackTouchID = d.nextFallbackTouchID%0x7f + 1
+	if d.nextFallbackTouchID == contacts[1-slot] {
+		d.nextFallbackTouchID = d.nextFallbackTouchID%0x7f + 1
+	}
+	contacts[slot] = d.nextFallbackTouchID
+	d.fallbackTouchIDs[slot] = d.nextFallbackTouchID
 }

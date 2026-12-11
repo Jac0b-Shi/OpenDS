@@ -1,6 +1,6 @@
 diff --git b/OPENDS-PATCH.md b/OPENDS-PATCH.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..15087070a8c1689b839d5769730c3472f36be8b4
+index 0000000000000000000000000000000000000000..51efbebf022ad5ae8af22b74251b35f72c2eb547
 --- /dev/null
 +++ b/OPENDS-PATCH.md
 @@ -0,0 +1,102 @@
@@ -98,9 +98,9 @@ index 0000000000000000000000000000000000000000..15087070a8c1689b839d5769730c3472
 +avoid a circular dependency on the DLL hash recorded here.
 +
 +<!-- BUILD-INFO:BEGIN -->
-+DLL SHA-256: `033b5c0aede246c6fa676a914a048c4197ec47b6d0cb43a5ca8965a7882827ef`
++DLL SHA-256: `3bb288d536132df1ebace8857aa0b09ae35f4977ac390f3102e927412118aa25`
 +
-+Source SHA-256 (rules in build-info.json): `54b4f27df9582f7902a523244d78a80a6e46ea3013cd6d04751b9a1d6138069d`
++Source SHA-256 (rules in build-info.json): `c0520f4658657abb8b32f60f18f8d50d99b7e3a27008d6dfdbcdd2146543f990`
 +
 +Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 +
@@ -227,11 +227,48 @@ index 773ada799b9cbc5e9842eced5d960bca252a5a7f..c983d4e070b94c4d27ae968d7004bd1b
 +	}
  	assert.Equal(t, third, d.HandleTransfer(ctx, 2, usbip.DirIn, nil))
  }
+diff --git a/device/dualsense/const.go b/device/dualsense/const.go
+index 4f9c5cc1a9859597bb3113f3fa6fda86df524b55..8ed3b630dbd4c2dd4ce4e6953d137c63177a6d44 100644
+--- a/device/dualsense/const.go
++++ b/device/dualsense/const.go
+@@ -26,6 +26,8 @@ const (
+ 	DefaultShellColor    = ShellColorBlack
+ )
+ 
++const ConnectStateUSB uint8 = 0x08
++
+ var DefaultBuildTime = time.Date(2025, time.July, 4, 10, 10, 32, 0, time.UTC)
+ 
+ const (
 diff --git a/device/dualsense/device.go b/device/dualsense/device.go
-index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1cdc82e6b5 100644
+index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb41bf9c780 100644
 --- a/device/dualsense/device.go
 +++ b/device/dualsense/device.go
-@@ -41,6 +41,8 @@ type DualSense struct {
+@@ -23,6 +23,9 @@ type DualSense struct {
+ 	inputState *InputState
+ 	metaState  *MetaState
+ 
++	speakerTestPrepared bool
++	speakerTestCallback func(bool)
++
+ 	outputFunc func(OutputState)
+ 	descriptor usb.Descriptor
+ 
+@@ -33,14 +36,21 @@ type DualSense struct {
+ 	edgeHandshake    [63]byte
+ 	hasEdgeHandshake bool
+ 
+-	seqCounter    uint8
+ 	timestampBase time.Time
+ 	edge          bool
+ 
++	// Synthesized input state, guarded by mtx.
++	seqCounter          uint8
++	touchWasActive      [2]bool
++	fallbackTouchIDs    [2]uint8
++	nextFallbackTouchID uint8
++
+ 	// Raw input passthrough (see raw.go): exact 64B USB report served
  	// verbatim while set; nil means synthesize. Immutable snapshots, so
  	// the interrupt path reads without locking.
  	rawReport atomic.Pointer[rawSnapshot]
@@ -240,7 +277,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  
  	// Synthesized mute LED state echoed in input report b[54] bit 2,
  	// derived from the last host output (AllowMuteLight-gated modes
-@@ -64,10 +66,11 @@ type DualSense struct {
+@@ -64,10 +74,11 @@ type DualSense struct {
  	// buffer. They receive the rear voice-coil pair only (see below).
  	hapticsSubs map[*hapticsSub]struct{}
  
@@ -256,7 +293,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  
  	// Feeder-driven feature-report overrides (Edge profile proxy, see
  	// feature_override.go), guarded by mtx.
-@@ -79,13 +82,11 @@ type DualSense struct {
+@@ -79,13 +90,11 @@ type DualSense struct {
  // micFrameSize is one 1ms mic frame: 48 samples of 2ch S16LE.
  const micFrameSize = 192
  
@@ -272,7 +309,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  func (d *DualSense) QueueMicrophonePCM(frame []byte) bool {
  	if len(frame) != micFrameSize {
  		return false
-@@ -95,11 +96,10 @@ func (d *DualSense) QueueMicrophonePCM(frame []byte) bool {
+@@ -95,11 +104,10 @@ func (d *DualSense) QueueMicrophonePCM(frame []byte) bool {
  	if d.alts[2] == 0 {
  		return false
  	}
@@ -287,7 +324,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  	return true
  }
  
-@@ -107,12 +107,10 @@ func (d *DualSense) QueueMicrophonePCM(frame []byte) bool {
+@@ -107,12 +115,10 @@ func (d *DualSense) QueueMicrophonePCM(frame []byte) bool {
  func (d *DualSense) popMicrophoneFrame() []byte {
  	d.mtx.Lock()
  	defer d.mtx.Unlock()
@@ -302,7 +339,18 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  }
  
  // SpeakerEvent is one speaker-stream item: PCM audio or a generation
-@@ -367,6 +365,7 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
+@@ -318,7 +324,9 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
+ 		if newMeta.BatteryVoltage != 0 {
+ 			metaState.BatteryVoltage = newMeta.BatteryVoltage
+ 		}
+-		metaState.ShellColor = newMeta.ShellColor
++		if newMeta.ShellColor != "" {
++			metaState.ShellColor = newMeta.ShellColor
++		}
+ 	}
+ 
+ 	devDesc := baseDeviceDescriptor()
+@@ -367,6 +375,7 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
  
  	d.inputState = NewInputState()
  	d.inputCh = make(chan *InputState, 1)
@@ -310,7 +358,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  	d.inputCh <- d.inputState
  	d.timestampBase = time.Now()
  
-@@ -465,6 +464,14 @@ func (d *DualSense) HandleTransfer(ctx context.Context, ep uint32, dir uint32, o
+@@ -465,6 +474,14 @@ func (d *DualSense) HandleTransfer(ctx context.Context, ep uint32, dir uint32, o
  		case 4:
  			// Raw passthrough wins when a feeder pipes real reports.
  			if raw := d.rawInputReport(); raw != nil {
@@ -325,7 +373,15 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  				return raw
  			}
  			select {
-@@ -686,13 +693,11 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
+@@ -583,6 +600,7 @@ func (d *DualSense) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex,
+ 			case reportType == reportTypeFeature && reportID == featureIDCommand && len(data) >= 3:
+ 				d.subcommand[0] = data[1]
+ 				d.subcommand[1] = data[2]
++				d.handleSpeakerTestCommand(data[1:])
+ 				return nil, true
+ 			case reportType == reportTypeFeature && reportID == featureIDEdgeHandshake && len(data) >= 64:
+ 				// Edge profile handshake: verbatim echo of the 0x20
+@@ -686,13 +704,11 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
  			// while closed but leaves queued Opus in place (up to
  			// ~80ms stale on reopen); the virtual device flushes
  			// instead.
@@ -341,6 +397,254 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..0c13656e8cd8f34ec162addcc57c2c1c
  		d.fireSpeakerEvent(SpeakerEvent{Reset: true})
  		d.fireHapticsEvent(HapticsEvent{Reset: true})
  	}
+@@ -993,9 +1009,8 @@ func (d *DualSense) noteOutputMuteLight(fb OutputState) {
+ // Deliberately left zero (need a real-hardware capture to fill correctly,
+ // not sample constants): b[11:16] touch timestamps, b[41:48] trigger
+ // effect state echo, b[49] reserved marker (kept at the historical 0x10),
+-// b[50:52], b[54] except the mute-light bit (bit 0 headset-plugged and
+-// bits 1,3-7 stay zero: controller-side knowledge with no feeder
+-// channel), b[55:63] audio/headset flags and reserved tail.
++// b[50:52], b[54] except the USB connection and mute-light bits,
++// and b[55:63] audio/headset flags and reserved tail.
+ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
+ 	b := make([]byte, InputReportSize)
+ 
+@@ -1009,8 +1024,12 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
+ 	b[5] = s.L2
+ 	b[6] = s.R2
+ 
++	d.mtx.Lock()
+ 	d.seqCounter++
+ 	b[7] = d.seqCounter
++	contacts := d.touchContactBytes(s)
++	led := d.muteLED
++	d.mtx.Unlock()
+ 
+ 	usbDPad := uint8(DPadUSBNeutral)
+ 	switch {
+@@ -1051,34 +1070,69 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
+ 	// i.e. -4C), and hid-playstation reads the same offset as Celsius.
+ 	b[32] = byte(int8(min(max(math.Round(m.TemperatureCelsius), -128), 127)))
+ 
+-	// Contact bytes carry the feeder-supplied tracking IDs verbatim (real
+-	// controller IDs preserved end-to-end); feeders that do not track
+-	// send zero.
+-	touch1 := s.Touch1Tracking & 0x7F
+-	if !s.Touch1Active {
+-		touch1 |= TouchInactiveMask
+-	}
+-	b[33] = touch1
++	b[33] = contacts[0]
+ 	encodeTouchCoords(b[34:37], s.Touch1X, s.Touch1Y)
+-
+-	touch2 := s.Touch2Tracking & 0x7F
+-	if !s.Touch2Active {
+-		touch2 |= TouchInactiveMask
+-	}
+-	b[37] = touch2
++	b[37] = contacts[1]
+ 	encodeTouchCoords(b[38:41], s.Touch2X, s.Touch2Y)
+ 
+ 	b[49] = 0x10
+ 	b[53] = m.BatteryStatus
++	b[54] = ConnectStateUSB
+ 
+ 	// b[54] bit 2 echoes the host-driven mute LED (synthesized from the
+ 	// last output report; the dongle forwards the controller bit).
+-	d.mtx.Lock()
+-	led := d.muteLED
+-	d.mtx.Unlock()
+ 	if led {
+ 		b[54] |= 0x04
+ 	}
+ 
+ 	return b
+ }
++
++// touchContactBytes keeps feeder IDs and supplies a fallback when two active
++// contacts default to zero. The caller holds d.mtx.
++func (d *DualSense) touchContactBytes(s *InputState) [2]uint8 {
++	contacts := [2]uint8{s.Touch1Tracking & 0x7f, s.Touch2Tracking & 0x7f}
++	active := [2]bool{s.Touch1Active, s.Touch2Active}
++	for i, id := range contacts {
++		if id == 0 {
++			contacts[i] = d.fallbackTouchIDs[i]
++		} else {
++			d.fallbackTouchIDs[i] = 0
++		}
++	}
++
++	if active[0] && active[1] && contacts[0] == contacts[1] {
++		switch {
++		case d.fallbackTouchIDs[0] != 0:
++			d.assignFallbackTouchID(&contacts, 0)
++		case d.fallbackTouchIDs[1] != 0:
++			d.assignFallbackTouchID(&contacts, 1)
++		case contacts[0] == 0:
++			// Leave the already active contact alone. If both just
++			// arrived, the second slot takes the fallback.
++			slot := 1
++			if d.touchWasActive[1] && !d.touchWasActive[0] {
++				slot = 0
++			}
++			d.assignFallbackTouchID(&contacts, slot)
++		}
++	}
++
++	for i, isActive := range active {
++		if !isActive {
++			contacts[i] |= TouchInactiveMask
++			d.fallbackTouchIDs[i] = 0
++		}
++	}
++	d.touchWasActive = active
++	return contacts
++}
++
++func (d *DualSense) assignFallbackTouchID(contacts *[2]uint8, slot int) {
++	d.nextFallbackTouchID = d.nextFallbackTouchID%0x7f + 1
++	if d.nextFallbackTouchID == contacts[1-slot] {
++		d.nextFallbackTouchID = d.nextFallbackTouchID%0x7f + 1
++	}
++	contacts[slot] = d.nextFallbackTouchID
++	d.fallbackTouchIDs[slot] = d.nextFallbackTouchID
++}
+diff --git a/device/dualsense/input_test.go b/device/dualsense/input_test.go
+index b61385537743927879bb0910b3ebf19a64d74192..c30613b6543303867f424ab43e69e3cb5aced489 100644
+--- a/device/dualsense/input_test.go
++++ b/device/dualsense/input_test.go
+@@ -39,6 +39,34 @@ func TestInputReportBasics(t *testing.T) {
+ 	assert.Equal(t, uint8(DefaultBatteryStatus), b[53])
+ }
+ 
++func TestSyntheticInputReportUSBConnection(t *testing.T) {
++	ctx := context.Background()
++	for _, model := range []struct {
++		name string
++		edge bool
++	}{
++		{"DualSense", false},
++		{"Edge", true},
++	} {
++		t.Run(model.name, func(t *testing.T) {
++			d, err := new(nil, model.edge)
++			require.NoError(t, err)
++			report := d.HandleTransfer(ctx, 4, usbip.DirIn, nil)
++			require.Len(t, report, InputReportSize)
++			assert.Equal(t, byte(0x08), report[54])
++
++			out := make([]byte, 48)
++			out[0], out[2], out[9] = ReportIDOutput, Flag1AllowMuteLight, MuteLightOn
++			d.HandleTransfer(ctx, 3, usbip.DirOut, out)
++			assert.Equal(t, byte(0x0c), neutralReport(t, d)[54])
++
++			out[9] = MuteLightOff
++			d.HandleTransfer(ctx, 3, usbip.DirOut, out)
++			assert.Equal(t, byte(0x08), neutralReport(t, d)[54])
++		})
++	}
++}
++
+ func TestInputReportButtonsAndTriggers(t *testing.T) {
+ 	d, err := new(nil, false)
+ 	require.NoError(t, err)
+@@ -86,6 +114,53 @@ func TestInputReportTouchTracking(t *testing.T) {
+ 	assert.Equal(t, uint8(0x2A), back.Touch1Tracking)
+ }
+ 
++func TestSyntheticTouchIDsResolveUnspecifiedCollision(t *testing.T) {
++	d, err := NewEdge(nil)
++	require.NoError(t, err)
++	s := NewInputState()
++	report := func() []byte {
++		d.UpdateInputState(s)
++		return neutralReport(t, d)
++	}
++
++	// Zero is a valid supplied ID and remains unchanged for a single contact.
++	s.Touch2Active = true
++	assert.Equal(t, byte(0), report()[37])
++
++	// The contact that arrives second takes the fallback ID.
++	s.Touch1Active = true
++	b := report()
++	id := b[33]
++	require.NotZero(t, id)
++	assert.Equal(t, byte(0), b[37])
++	assert.Equal(t, id, report()[33])
++
++	// Preserve an explicit ID even when it conflicts with a fallback.
++	s.Touch2Tracking = id
++	b = report()
++	assert.Equal(t, id, b[37])
++	newID := b[33]
++	require.NotZero(t, newID)
++	assert.NotEqual(t, id, newID)
++
++	s.Touch2Active = false
++	assert.Equal(t, newID, report()[33])
++	s.Touch1Active = false
++	assert.Equal(t, newID|TouchInactiveMask, report()[33])
++
++	// A new pair gets a new fallback, while explicit distinct IDs pass through.
++	s.Touch1Active, s.Touch2Active = true, true
++	s.Touch2Tracking = 0
++	b = report()
++	assert.Equal(t, byte(0), b[33])
++	assert.NotEqual(t, newID, b[37])
++	assert.NotZero(t, b[37])
++	s.Touch1Tracking, s.Touch2Tracking = 0x12, 0x34
++	b = report()
++	assert.Equal(t, byte(0x12), b[33])
++	assert.Equal(t, byte(0x34), b[37])
++}
++
+ func TestInputReportSeqAdvances(t *testing.T) {
+ 	d, err := new(nil, false)
+ 	require.NoError(t, err)
+diff --git a/device/dualsense/meta_test.go b/device/dualsense/meta_test.go
+index 95df56a0239cc2273dcaa9619c295fa53f2c8be7..0c9bd932c028e24447011919518e010889f8d24a 100644
+--- a/device/dualsense/meta_test.go
++++ b/device/dualsense/meta_test.go
+@@ -3,6 +3,8 @@ package dualsense
+ import (
+ 	"testing"
+ 
++	"github.com/DualSenseClient/VIIPER/device"
++
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -31,3 +33,29 @@ func TestMergeMetaStateRules(t *testing.T) {
+ 	rep := d.featureReportPairing()
+ 	assert.Equal(t, []byte{0x09, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01}, rep[:7])
+ }
++
++func TestCreateKeepsDefaultShellColorWithPartialMetadata(t *testing.T) {
++	for _, constructor := range []struct {
++		name   string
++		create func(*device.CreateOptions) (*DualSense, error)
++	}{
++		{"DualSense", New},
++		{"DualSense Edge", NewEdge},
++	} {
++		t.Run(constructor.name, func(t *testing.T) {
++			for _, metadata := range []struct {
++				json  string
++				color string
++			}{
++				{`{"serial_number":"CUSTOM-SERIAL"}`, DefaultShellColor},
++				{`{"serial_number":"CUSTOM-SERIAL","shell_color":""}`, DefaultShellColor},
++				{`{"serial_number":"CUSTOM-SERIAL","shell_color":"00"}`, ShellColorWhite},
++			} {
++				d, err := constructor.create(&device.CreateOptions{DeviceSpecific: metadata.json})
++				require.NoError(t, err)
++				assert.Equal(t, metadata.color, d.GetDeviceSpecificArgs()["shell_color"])
++				assert.Equal(t, "CUSTOM-SERIAL", d.GetDescriptor().Strings[3])
++			}
++		})
++	}
++}
 diff --git b/device/dualsense/microphone_buffer.go b/device/dualsense/microphone_buffer.go
 new file mode 100644
 index 0000000000000000000000000000000000000000..39703027057043d09b42727a2059564adfc741c2
@@ -737,6 +1041,93 @@ index e7c2576c3a03775f55cd4426af3d9ed6139a68dc..4fc2df8f2062790cc5175ee4de3032d5
  }
  
  // rawInputReport returns the published snapshot, or nil when passthrough is
+diff --git b/device/dualsense/speaker_test_command.go b/device/dualsense/speaker_test_command.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b344c428217930150033a9de4e0f23a27fab1f87
+--- /dev/null
++++ b/device/dualsense/speaker_test_command.go
+@@ -0,0 +1,43 @@
++package dualsense
++
++// SetSpeakerTestCallback registers the host-facing speaker test start/stop hook.
++func (d *DualSense) SetSpeakerTestCallback(callback func(bool)) {
++	d.mtx.Lock()
++	defer d.mtx.Unlock()
++	d.speakerTestCallback = callback
++	d.speakerTestPrepared = false
++}
++
++func (d *DualSense) handleSpeakerTestCommand(command []byte) {
++	if command[0] != 6 { // audio test device
++		return
++	}
++	d.mtx.Lock()
++	defer d.mtx.Unlock()
++	switch command[1] {
++	case 4: // select the waveform output
++		d.speakerTestPrepared = false
++		if len(command) >= 22 && command[4] == 8 {
++			for i, value := range command[2:] {
++				if i != 2 && value != 0 {
++					return
++				}
++			}
++			d.speakerTestPrepared = true
++		}
++	case 2: // start or stop the waveform
++		if len(command) < 5 || command[3] != 1 || command[4] != 0 || command[2] > 1 {
++			return
++		}
++		for _, value := range command[5:] {
++			if value != 0 {
++				return
++			}
++		}
++		start := command[2] == 1
++		if d.speakerTestCallback != nil && (!start || d.speakerTestPrepared) {
++			d.speakerTestCallback(start)
++		}
++		d.speakerTestPrepared = false
++	}
++}
+diff --git b/device/dualsense/speaker_test_command_test.go b/device/dualsense/speaker_test_command_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..70d0ba854fec68dd33af3a4b94a66f9bccca7fcc
+--- /dev/null
++++ b/device/dualsense/speaker_test_command_test.go
+@@ -0,0 +1,32 @@
++package dualsense
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestUSBFeatureSpeakerTestCommand(t *testing.T) {
++	for _, edge := range []bool{false, true} {
++		d, err := new(nil, edge)
++		require.NoError(t, err)
++		var calls []bool
++		d.SetSpeakerTestCallback(func(active bool) { calls = append(calls, active) })
++		send := func(command ...byte) {
++			report := make([]byte, 64)
++			report[0] = featureIDCommand
++			copy(report[1:], command)
++			_, handled := d.HandleControl(hidClassOUT, hidSetReport, 0x0380, 3, 64, report)
++			require.True(t, handled)
++		}
++		send(6, 2, 1, 1, 0)
++		send(6, 4, 0, 0, 0, 0, 4, 0, 6)
++		send(6, 2, 1, 1, 0)
++		require.Empty(t, calls, "bare start and headphone setup do not start the speaker")
++		send(6, 4, 0, 0, 8)
++		send(6, 2, 1, 1, 0)
++		send(6, 2, 1, 1, 0)
++		send(6, 2, 0, 1, 0)
++		require.Equal(t, []bool{true, false}, calls)
++	}
++}
 diff --git a/device/isoc_framing_test.go b/device/isoc_framing_test.go
 index 9fb036964ad2a380789bc28e78be12c4961b1256..582707f8fc4051b55b946bd46e1bb45d8b9693c9 100644
 --- a/device/isoc_framing_test.go
@@ -1081,9 +1472,20 @@ index 4a9bad22c05354bd29a5382a064fd67484943ef9..146af925ec48cb730fe25307cd513796
  require (
  	fyne.io/systray v1.12.2
 diff --git a/internal/server/usb/iso_test.go b/internal/server/usb/iso_test.go
-index 8e8cbed97d7bddac0a024b6217e06e544133757e..08f51f7d6e3dcee10dfdd8b5e6445baff987c317 100644
+index 8e8cbed97d7bddac0a024b6217e06e544133757e..69377fcb52cd920b4737d4c5a73850adcf2a6fbe 100644
 --- a/internal/server/usb/iso_test.go
 +++ b/internal/server/usb/iso_test.go
+@@ -3,9 +3,9 @@ package usb
+ import (
+ 	"encoding/binary"
+ 	"testing"
++	"time"
+ 
+ 	usbdesc "github.com/DualSenseClient/VIIPER/usb"
+-	"github.com/DualSenseClient/VIIPER/usbip"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
 @@ -25,29 +25,46 @@ func isoReq(lengths ...uint32) []byte {
  }
  
@@ -1141,11 +1543,98 @@ index 8e8cbed97d7bddac0a024b6217e06e544133757e..08f51f7d6e3dcee10dfdd8b5e6445baf
  }
  
  func mixedEndpointDescriptor() *usbdesc.Descriptor {
+@@ -56,7 +73,7 @@ func mixedEndpointDescriptor() *usbdesc.Descriptor {
+ 			{
+ 				Descriptor: usbdesc.InterfaceDescriptor{BInterfaceNumber: 0x01},
+ 				Endpoints: []usbdesc.EndpointDescriptor{
+-					{BEndpointAddress: 0x01, BMAttributes: 0x09}, // isoc OUT
++					{BEndpointAddress: 0x01, BMAttributes: 0x09, BInterval: 1}, // isoc OUT
+ 				},
+ 			},
+ 			{
+@@ -69,11 +86,26 @@ func mixedEndpointDescriptor() *usbdesc.Descriptor {
+ 	}
+ }
+ 
+-func TestIsIsochronousEndpoint(t *testing.T) {
++func TestIsochronousEndpointInterval(t *testing.T) {
+ 	desc := mixedEndpointDescriptor()
+-	assert.True(t, isIsochronousEndpoint(desc, 1, usbip.DirOut))
+-	assert.False(t, isIsochronousEndpoint(desc, 4, usbip.DirIn))
+-	assert.False(t, isIsochronousEndpoint(desc, 1, usbip.DirIn)) // wrong direction
+-	assert.False(t, isIsochronousEndpoint(desc, 0, usbip.DirIn)) // EP0 never
+-	assert.False(t, isIsochronousEndpoint(desc, 9, usbip.DirIn)) // unknown
++	desc.Device.Speed = 2
++	assert.Equal(t, time.Millisecond, isochronousEndpointInterval(desc, 0x01))
++	for _, addr := range []uint8{0x84, 0x81, 0x80, 0x89} {
++		assert.Zero(t, isochronousEndpointInterval(desc, addr))
++	}
++
++	// IN and OUT can share an endpoint number with different intervals.
++	desc.Interfaces[0].Endpoints = append(desc.Interfaces[0].Endpoints,
++		usbdesc.EndpointDescriptor{BEndpointAddress: 0x81, BMAttributes: 0x01, BInterval: 3})
++	assert.Equal(t, 4*time.Millisecond, isochronousEndpointInterval(desc, 0x81))
++	desc.Device.Speed = 3
++	assert.Equal(t, 125*time.Microsecond, isochronousEndpointInterval(desc, 0x01))
++	assert.Equal(t, 500*time.Microsecond, isochronousEndpointInterval(desc, 0x81))
++	desc.Device.Speed = 4
++	assert.Equal(t, 500*time.Microsecond, isochronousEndpointInterval(desc, 0x81))
++
++	for _, invalid := range []uint8{0, 17, 255} {
++		desc.Interfaces[0].Endpoints[0].BInterval = invalid
++		assert.Equal(t, 125*time.Microsecond, isochronousEndpointInterval(desc, 0x01))
++	}
+ }
 diff --git a/internal/server/usb/isoc_pacing_test.go b/internal/server/usb/isoc_pacing_test.go
-index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441bf718051 100644
+index 0e680623233805bd4bf28aaa3fbda2d3998e527c..bbd89f62ac60c90f54753c0110a3bde1d0cbae91 100644
 --- a/internal/server/usb/isoc_pacing_test.go
 +++ b/internal/server/usb/isoc_pacing_test.go
-@@ -70,3 +70,36 @@ func TestIsocPacerCancelsOnContext(t *testing.T) {
+@@ -12,7 +12,7 @@ import (
+ // The first reservation must be served immediately (no artificial delay when
+ // the stream is idle) and anchor the following frame slots.
+ func TestIsocPacerIdleStartsImmediately(t *testing.T) {
+-	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
+ 	start := time.Now()
+ 	require.True(t, p.wait(context.Background(), 4))
+ 	assert.Less(t, time.Since(start), 50*time.Millisecond, "idle URB must not be delayed")
+@@ -22,7 +22,7 @@ func TestIsocPacerIdleStartsImmediately(t *testing.T) {
+ // one-packet URBs takes one millisecond each, so the host cannot consume
+ // audio faster than realtime.
+ func TestIsocPacerSerializesFrames(t *testing.T) {
+-	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
+ 	require.True(t, p.wait(context.Background(), 1)) // anchor, immediate
+ 
+ 	start := time.Now()
+@@ -36,7 +36,7 @@ func TestIsocPacerSerializesFrames(t *testing.T) {
+ 
+ // A URB's duration scales with its packet count (one frame per packet).
+ func TestIsocPacerScalesWithPacketCount(t *testing.T) {
+-	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
+ 	require.True(t, p.wait(context.Background(), 8)) // anchor
+ 
+ 	start := time.Now()
+@@ -47,7 +47,7 @@ func TestIsocPacerScalesWithPacketCount(t *testing.T) {
+ // After an idle gap the credit is clamped: a burst following a pause is
+ // served immediately rather than replaying the missed frames.
+ func TestIsocPacerClampsAfterIdle(t *testing.T) {
+-	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
+ 	require.True(t, p.wait(context.Background(), 1))
+ 
+ 	time.Sleep(20 * time.Millisecond)
+@@ -58,7 +58,7 @@ func TestIsocPacerClampsAfterIdle(t *testing.T) {
+ 
+ // Cancellation (UNLINK / device removal) must release a waiting URB.
+ func TestIsocPacerCancelsOnContext(t *testing.T) {
+-	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
+ 	require.True(t, p.wait(context.Background(), 1)) // anchor one frame ahead
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -70,3 +70,45 @@ func TestIsocPacerCancelsOnContext(t *testing.T) {
  	assert.False(t, p.wait(ctx, 100), "cancelled wait must report false")
  	assert.Less(t, time.Since(start), 500*time.Millisecond, "cancellation must release promptly")
  }
@@ -1154,7 +1643,7 @@ index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441
 +// submission order: the first idle URB starts immediately while pipelined URBs
 +// deliver at the start of their reserved slot and complete at its end.
 +func TestIsocPacerReserveSerializesSlots(t *testing.T) {
-+	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
 +	base := time.Now()
 +	s1, d1 := p.reserveWindowAt(base, 10)
 +	s2, d2 := p.reserveWindowAt(base, 10)
@@ -1171,7 +1660,7 @@ index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441
 +// re-anchor the first to now and space the second by a full slot duration so
 +// back-to-back late arrivals cannot burst into the feeder queue.
 +func TestIsocPacerReserveWindowPreventsLateBurst(t *testing.T) {
-+	var p isocPacer
++	p := isocPacer{interval: time.Millisecond}
 +	base := time.Now()
 +	_, d1 := p.reserveWindowAt(base, 10)
 +	late := d1.Add(9900 * time.Microsecond)
@@ -1182,8 +1671,17 @@ index 0e680623233805bd4bf28aaa3fbda2d3998e527c..1de3438564f355a94ff64f5a12b4d441
 +	assert.Equal(t, 10*time.Millisecond, d2.Sub(s2))
 +	assert.Equal(t, 10*time.Millisecond, d3.Sub(s3))
 +}
++
++func TestIsocPacerUsesEndpointServiceInterval(t *testing.T) {
++	base := time.Now()
++	p := isocPacer{interval: 125 * time.Microsecond}
++	start, due := p.reserveWindowAt(base, 10)
++	assert.Equal(t, base, start)
++	assert.Equal(t, 1250*time.Microsecond, due.Sub(start))
++	assert.Equal(t, due.Add(125*time.Microsecond), p.reserveAt(base, 1))
++}
 diff --git a/internal/server/usb/server.go b/internal/server/usb/server.go
-index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d201d1c04d2 100644
+index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..b5929893e354cfea9034fe2bed29d8dec1a7d4f4 100644
 --- a/internal/server/usb/server.go
 +++ b/internal/server/usb/server.go
 @@ -604,19 +604,26 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
@@ -1227,7 +1725,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  				return fmt.Errorf("write RET_SUBMIT iso descriptors: %w", err)
  			}
  		}
-@@ -646,16 +653,47 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -646,22 +653,53 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  		}
  		return nil
  	}
@@ -1281,6 +1779,13 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  
  	var respMu sync.Mutex
  	lastInResp := map[uint32][]byte{}
+ 
+ 	// One frame clock per isochronous endpoint, shared by concurrent URBs.
+-	var isocPacers sync.Map // uint32 (ep) -> *isocPacer
++	isocPacers := make(map[uint8]*isocPacer)
+ 
+ 	var outPayloadScratch []byte
+ 
 @@ -715,8 +753,12 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  		if cmd == usbip.CmdUnlinkCode {
  			unlinkSeq := binary.BigEndian.Uint32(hdr[urbHdrOffsetUnlink : urbHdrOffsetUnlink+4])
@@ -1311,8 +1816,33 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  			_ = ret.Write(writer)
  			if bw != nil {
  				_ = bw.Flush()
-@@ -780,21 +824,42 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
- 		isoc := isIsochronousEndpoint(dev.GetDescriptor(), ep, dir)
+@@ -747,7 +791,12 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 		// endpoints. Other endpoints may carry arbitrary values in the
+ 		// number_of_packets field (usbip-win2 sends 0xFFFFFFFF on control
+ 		// traffic); the field must be ignored there to stay in sync.
+-		if !isIsochronousEndpoint(dev.GetDescriptor(), ep, dir) {
++		isoAddr := uint8(ep)
++		if dir == usbip.DirIn {
++			isoAddr |= 0x80
++		}
++		isoInterval := isochronousEndpointInterval(dev.GetDescriptor(), isoAddr)
++		if isoInterval == 0 {
+ 			nPkts = 0
+ 		} else if nPkts > maxIsoPackets {
+ 			return fmt.Errorf("isoc packet count %d exceeds limit %d (seq=%d)", nPkts, maxIsoPackets, seq)
+@@ -777,27 +826,51 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+ 			}
+ 		}
+ 
+-		isoc := isIsochronousEndpoint(dev.GetDescriptor(), ep, dir)
++		var pacer *isocPacer
++		if nPkts > 0 {
++			pacer = isocPacers[isoAddr]
++			if pacer == nil {
++				pacer = &isocPacer{interval: isoInterval}
++				isocPacers[isoAddr] = pacer
++			}
++		}
  
  		if dir == usbip.DirIn && ep != 0 {
 -			urbCtx, urbCancel := context.WithCancel(ctx)
@@ -1322,12 +1852,13 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 +			pending[seq] = &pendingUrb{cancel: urbCancel}
  			pendingMu.Unlock()
  			interval := endpointInterval(dev.GetDescriptor(), ep)
- 			var pacer *isocPacer
+-			var pacer *isocPacer
+-			if isoc && nPkts > 0 {
+-				p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
+-				pacer = p.(*isocPacer)
 +			var previous <-chan struct{}
 +			var completed chan struct{}
- 			if isoc && nPkts > 0 {
- 				p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
- 				pacer = p.(*isocPacer)
++			if pacer != nil {
 +				previous = isocInTail[ep]
 +				completed = make(chan struct{})
 +				isocInTail[ep] = completed
@@ -1352,11 +1883,16 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  				var respData []byte
 +				var packetActuals []uint32
  				if pacer != nil {
+-					// Isochronous IN: one packet per USB frame. Each packet is a
+-					// separate service opportunity, so the device is asked once
+-					// per frame and the reply is held until that frame elapses.
 +					packetActuals = make([]uint32, nPkts)
- 					// Isochronous IN: one packet per USB frame. Each packet is a
- 					// separate service opportunity, so the device is asked once
- 					// per frame and the reply is held until that frame elapses.
-@@ -809,6 +874,10 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
++					// Isochronous IN asks the device for one packet per
++					// service interval and holds the reply until each elapses.
+ 					// This keeps the host consuming the stream at its real rate
+ 					// and lets a multi-packet URB carry a real frame per packet
+ 					// instead of one frame followed by silence.
+@@ -809,6 +882,10 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  						if urbCtx.Err() != nil {
  							return
  						}
@@ -1367,7 +1903,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  						respData = append(respData, part...)
  					}
  				} else {
-@@ -846,11 +915,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -846,11 +923,7 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  					}
  				}
  
@@ -1380,7 +1916,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  					if isClientDisconnect(err) {
  						s.logger.Debug("URB completion after disconnect", "seq", seq, "error", err)
  					} else {
-@@ -861,41 +926,138 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -861,41 +934,136 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			continue
  		}
  
@@ -1388,15 +1924,16 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 -		// the host must not be able to flush a whole audio buffer at CPU speed.
 -		// The completion is deferred so the read loop keeps accepting
 -		// pipelined URBs; the device sees each payload when its frame arrives.
+-		if isoc && dir == usbip.DirOut && ep != 0 && nPkts > 0 {
+-			p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
+-			pacer := p.(*isocPacer)
+-			// The payload aliases the reusable read scratch buffer, so the
+-			// deferred completion needs its own copy.
 +		// Isochronous OUT reserves its USB frame window [start, due) in submission
 +		// order, delivers PCM to the device at the slot start (removing a full
 +		// URB-duration delay without bursting pipelined URBs into the feeder), and
 +		// paces RET_SUBMIT completions to the slot end in submission order.
- 		if isoc && dir == usbip.DirOut && ep != 0 && nPkts > 0 {
- 			p, _ := isocPacers.LoadOrStore(ep, &isocPacer{})
- 			pacer := p.(*isocPacer)
--			// The payload aliases the reusable read scratch buffer, so the
--			// deferred completion needs its own copy.
++		if pacer != nil && dir == usbip.DirOut {
 +			stream, ok := isocOutStreams[ep]
 +			if !ok {
 +				stCtx, stCancel := context.WithCancel(connCtx)
@@ -1463,9 +2000,8 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 +					pendingMu.Lock()
 +					delete(pending, seq)
 +					pendingMu.Unlock()
- 					return
- 				}
--				if urbCtx.Err() != nil {
++					return
++				}
 +				if paced && urbCtx.Err() == nil {
 +					if err := completePendingRet(seq, 0, xferLen, nil, true, nPkts, isoReq, xferLen, nil); err != nil {
 +						if isClientDisconnect(err) {
@@ -1474,8 +2010,9 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 +							s.logger.Error("write async RET_SUBMIT", "seq", seq, "error", err)
 +						}
 +					}
-+					return
-+				}
+ 					return
+ 				}
+-				if urbCtx.Err() != nil {
 +				if streamCtx.Err() != nil {
 +					// Aborted by SET_INTERFACE while still pending (not unlinked):
 +					// retire the URB cleanly with -ECONNRESET before the reset replies.
@@ -1529,7 +2066,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 +							}
 +							delete(isocOutStreams, outEp)
 +						}
-+						isocPacers.Delete(outEp)
++						delete(isocPacers, epDesc.BEndpointAddress)
  					}
  				}
 -			}(seq, payloadCopy, nPkts, isoReq)
@@ -1538,7 +2075,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  		}
  
  		// EP0 and non-isochronous OUT transfers never block and are handled in order.
-@@ -907,17 +1069,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
+@@ -907,17 +1075,18 @@ func (s *Server) handleUrbStream(conn net.Conn, dev usb.Device) error {
  			isoActual = uint32(len(outPayload))
  			respData = nil
  		}
@@ -1562,7 +2099,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  	out := make([]byte, len(tmpl))
  	copy(out, tmpl)
  	remaining := actualTotal
-@@ -925,12 +1088,15 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
+@@ -925,36 +1094,42 @@ func buildIsoReply(tmpl []byte, nPkts uint32, actualTotal uint32) []byte {
  		o := i * isoDescSize
  		reqLen := binary.BigEndian.Uint32(out[o+4 : o+8])
  		actual := reqLen
@@ -1580,8 +2117,72 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  	}
  	return out
  }
-@@ -990,27 +1156,64 @@ type isocPacer struct {
- 	last time.Time
+ 
+-// isIsochronousEndpoint reports whether ep (endpoint number; direction from
+-// dir) is an isochronous endpoint in desc. Only isochronous transfers carry
+-// packet descriptors on the wire.
+-func isIsochronousEndpoint(desc *usb.Descriptor, ep uint32, dir uint32) bool {
+-	if ep == 0 {
+-		return false
+-	}
+-	addr := uint8(ep)
+-	if dir == usbip.DirIn {
+-		addr |= 0x80
++// isochronousEndpointInterval returns the service interval for an isochronous
++// endpoint address, or zero when the transfer has no packet descriptors.
++func isochronousEndpointInterval(desc *usb.Descriptor, addr uint8) time.Duration {
++	if addr&0x7f == 0 {
++		return 0
+ 	}
+-	for i := range desc.Interfaces {
+-		for _, epDesc := range desc.Interfaces[i].Endpoints {
+-			if epDesc.BEndpointAddress != addr {
++	for _, iface := range desc.Interfaces {
++		for _, ep := range iface.Endpoints {
++			if ep.BEndpointAddress != addr || ep.BMAttributes&0x03 != 0x01 {
+ 				continue
+ 			}
+-			return epDesc.BMAttributes&0x03 == 0x01
++			period := time.Millisecond
++			if desc.Device.Speed >= 3 { // high-speed or SuperSpeed
++				period = 125 * time.Microsecond
++			}
++			// Keep one service interval for incomplete descriptors.
++			if ep.BInterval >= 1 && ep.BInterval <= 16 {
++				period <<= ep.BInterval - 1
++			}
++			return period
+ 		}
+ 	}
+-	return false
++	return 0
+ }
+ 
+ func endpointInterval(desc *usb.Descriptor, ep uint32) time.Duration {
+@@ -973,44 +1148,77 @@ func endpointInterval(desc *usb.Descriptor, ep uint32) time.Duration {
+ 	return 0
+ }
+ 
+-// usbFrameInterval is one full-speed USB frame: the isochronous service
+-// interval. A device with BInterval 1 is polled once per frame, so a URB
+-// carrying N packets occupies N frames.
+-const usbFrameInterval = time.Millisecond
+-
+ // isocPacer models the USB frame clock for isochronous transfers. Without it
+ // URBs complete in microseconds: the host (usbaudio.sys) then consumes
+ // audio as fast as it can submit, advancing its stream position at CPU speed.
+ // Anything slaved to the audio clock — video players, games — runs fast.
+-// One packet of a URB belongs to one USB frame; the reply may only be sent
+-// after that frame has elapsed. URBs are tracked independently, so the host
++// One packet of a URB occupies one service interval; the reply may only be
++// sent after that interval has elapsed. URBs are tracked independently, so the host
+ // can pipeline several while each is still held for its own frames.
+ type isocPacer struct {
+-	mu   sync.Mutex
+-	last time.Time
++	mu       sync.Mutex
++	last     time.Time
++	interval time.Duration
  }
  
 -// wait blocks until nPackets USB frames have elapsed since the previous
@@ -1596,8 +2197,9 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  	if nPackets == 0 {
 -		return true
 +		return time.Time{}, time.Time{}
-+	}
-+	d := time.Duration(nPackets) * usbFrameInterval
+ 	}
+-	d := time.Duration(nPackets) * usbFrameInterval
++	d := time.Duration(nPackets) * p.interval
 +	p.mu.Lock()
 +	start := p.last
 +	if start.IsZero() || now.After(start) {
@@ -1620,8 +2222,8 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
 +func (p *isocPacer) reserveAt(now time.Time, nPackets uint32) time.Time {
 +	if nPackets == 0 {
 +		return time.Time{}
- 	}
- 	d := time.Duration(nPackets) * usbFrameInterval
++	}
++	d := time.Duration(nPackets) * p.interval
  	p.mu.Lock()
 -	now := time.Now()
  	start := p.last
@@ -1639,14 +2241,14 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  	p.mu.Unlock()
 +	return due
 +}
-+
+ 
+-	wait := time.Until(start.Add(d))
 +// reserve claims the next nPackets USB frame slots in submission order and
 +// returns the wall-clock deadline when those frames complete.
 +func (p *isocPacer) reserve(nPackets uint32) time.Time {
 +	return p.reserveAt(time.Now(), nPackets)
 +}
- 
--	wait := time.Until(start.Add(d))
++
 +func waitUntil(ctx context.Context, due time.Time) bool {
 +	if due.IsZero() {
 +		return true
@@ -1655,11 +2257,11 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  	if wait <= 0 {
  		return true
  	}
-@@ -1024,6 +1227,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
+@@ -1024,6 +1232,12 @@ func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
  	}
  }
  
-+// wait blocks until nPackets USB frames have elapsed since the previous
++// wait blocks until nPackets service intervals have elapsed since the previous
 +// reservation, or until ctx is cancelled. Returns false when cancelled.
 +func (p *isocPacer) wait(ctx context.Context, nPackets uint32) bool {
 +	return waitUntil(ctx, p.reserve(nPackets))
@@ -1668,7 +2270,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  // isClientDisconnect tests whether an error represents a normal client
  // disconnect (EOF, ECONNRESET, broken pipe, or the Windows WSAECONNRESET
  // translated error). We treat those as normal client disconnects and log
-@@ -1032,7 +1241,7 @@ func isClientDisconnect(err error) bool {
+@@ -1032,7 +1246,7 @@ func isClientDisconnect(err error) bool {
  	if err == nil {
  		return false
  	}
@@ -1677,7 +2279,7 @@ index 7e49faf606d6e108a6851592ed1ef14950eb5bcb..ebf5232c3518182c0ae21a6f21b75d20
  		return true
  	}
  	var opErr *net.OpError
-@@ -1045,7 +1254,7 @@ func isClientDisconnect(err error) bool {
+@@ -1045,7 +1259,7 @@ func isClientDisconnect(err error) bool {
  		}
  	}
  	e := strings.ToLower(err.Error())
@@ -1770,10 +2372,53 @@ index 0000000000000000000000000000000000000000..02c9f5d58f6aff01e0acb6cc728d0aa6
 +	}
 +}
 diff --git a/lib/viiper/dualsense.go b/lib/viiper/dualsense.go
-index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d97010f89876a 100644
+index 4c250f56bd42478c8825d5ef3196ee7f40163e60..191c3a1e34ac8ab7b6cf059822dbd26b95accaed 100644
 --- a/lib/viiper/dualsense.go
 +++ b/lib/viiper/dualsense.go
-@@ -391,26 +391,101 @@ func SetDualSenseOutputCallback(handle C.DSDeviceHandle, cb C.DSOutputCallback)
+@@ -135,6 +135,11 @@ static void viiper_call_ds_audio(DSAudioCallback fn, DSDeviceHandle handle, cons
+ 	fn(handle, pcm, length);
+ }
+ 
++typedef void (*DSSpeakerTestCallback)(DSDeviceHandle handle, uint8_t active);
++static void viiper_call_ds_speaker_test(DSSpeakerTestCallback fn, DSDeviceHandle handle, uint8_t active) {
++	fn(handle, active);
++}
++
+ typedef void (*DSSpeakerResetCallback)(DSDeviceHandle handle);
+ 
+ static void viiper_call_ds_reset(DSSpeakerResetCallback fn, DSDeviceHandle handle) {
+@@ -339,6 +344,30 @@ func SetDualSenseDeviceState(handle C.DSDeviceHandle, state C.DSDeviceState) boo
+ 	return true
+ }
+ 
++//export SetDualSenseSpeakerTestCallback
++func SetDualSenseSpeakerTestCallback(handle C.DSDeviceHandle, cb C.DSSpeakerTestCallback) bool {
++	dhw, ok := cgo.Handle(handle).Value().(*deviceHandleWrapper)
++	if !ok {
++		return false
++	}
++	ds, ok := dhw.device.(*dualsense.DualSense)
++	if !ok {
++		return false
++	}
++	if cb == nil {
++		ds.SetSpeakerTestCallback(nil)
++		return true
++	}
++	ds.SetSpeakerTestCallback(func(active bool) {
++		var value C.uint8_t
++		if active {
++			value = 1
++		}
++		C.viiper_call_ds_speaker_test(cb, handle, value)
++	})
++	return true
++}
++
+ // SetDualSenseOutputCallback sets a callback to be invoked when the host sends output (rumble/triggers/LED) commands to the device.
+ // @param handle Handle to the DualSense device.
+ // @param callback Callback receiving the full output state. Pass NULL to clear.
+@@ -391,26 +420,101 @@ func SetDualSenseOutputCallback(handle C.DSDeviceHandle, cb C.DSOutputCallback)
  	return true
  }
  
@@ -1890,7 +2535,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  }
  
  // SetDualSenseAudioOutCallback sets a callback invoked with the exact bytes
-@@ -429,24 +504,7 @@ func SetDualSenseAudioOutCallback(handle C.DSDeviceHandle, cb C.DSAudioCallback)
+@@ -429,24 +533,7 @@ func SetDualSenseAudioOutCallback(handle C.DSDeviceHandle, cb C.DSAudioCallback)
  	if !ok {
  		return false
  	}
@@ -1916,7 +2561,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  	return true
  }
  
-@@ -466,44 +524,10 @@ func SetDualSenseSpeakerResetCallback(handle C.DSDeviceHandle, cb C.DSSpeakerRes
+@@ -466,44 +553,10 @@ func SetDualSenseSpeakerResetCallback(handle C.DSDeviceHandle, cb C.DSSpeakerRes
  	if !ok {
  		return false
  	}
@@ -1962,7 +2607,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  // SetDualSenseRealtimeHapticsCallback sets a callback invoked with the
  // rear voice-coil pair (2ch S16LE @48kHz) for minimal-latency haptics
  // forwarding; resampling to the 3kHz haptics rate is feeder-side. Same
-@@ -616,6 +640,34 @@ func SetDualSenseMicrophonePCM(handle C.DSDeviceHandle, data *C.uint8_t, length
+@@ -616,6 +669,34 @@ func SetDualSenseMicrophonePCM(handle C.DSDeviceHandle, data *C.uint8_t, length
  	return dsDevice.QueueMicrophonePCM(frame)
  }
  
@@ -1997,7 +2642,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  // SetDualSenseRawInputReport pipes one exact 64B USB input report 0x01
  // (real controller bytes). While set, interrupt IN and GET_REPORT serve it
  // verbatim; ClearDualSenseRawInputReport restores synthetic reports.
-@@ -657,6 +709,19 @@ func ClearDualSenseRawInputReport(handle C.DSDeviceHandle) bool {
+@@ -657,6 +738,19 @@ func ClearDualSenseRawInputReport(handle C.DSDeviceHandle) bool {
  	return true
  }
  
@@ -2017,7 +2662,7 @@ index 4c250f56bd42478c8825d5ef3196ee7f40163e60..0027ae7767531a975379b3c5d16d9701
  // SetDualSenseFeatureReport stores a verbatim GET_REPORT response for one
  // feature ID (report ID at data[0], exact descriptor length), e.g. Edge
  // profile snapshots 0x70-0x7B pushed from a physical controller.
-@@ -720,8 +785,7 @@ func RemoveDualSenseDevice(handle C.DSDeviceHandle) bool {
+@@ -720,8 +814,7 @@ func RemoveDualSenseDevice(handle C.DSDeviceHandle) bool {
  	shw.deviceHandles[busID] = slices.DeleteFunc(shw.deviceHandles[busID], func(h deviceHandle) bool {
  		return h == deviceHandle(handle)
  	})

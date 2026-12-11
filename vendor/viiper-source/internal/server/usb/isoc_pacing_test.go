@@ -12,7 +12,7 @@ import (
 // The first reservation must be served immediately (no artificial delay when
 // the stream is idle) and anchor the following frame slots.
 func TestIsocPacerIdleStartsImmediately(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	start := time.Now()
 	require.True(t, p.wait(context.Background(), 4))
 	assert.Less(t, time.Since(start), 50*time.Millisecond, "idle URB must not be delayed")
@@ -22,7 +22,7 @@ func TestIsocPacerIdleStartsImmediately(t *testing.T) {
 // one-packet URBs takes one millisecond each, so the host cannot consume
 // audio faster than realtime.
 func TestIsocPacerSerializesFrames(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	require.True(t, p.wait(context.Background(), 1)) // anchor, immediate
 
 	start := time.Now()
@@ -36,7 +36,7 @@ func TestIsocPacerSerializesFrames(t *testing.T) {
 
 // A URB's duration scales with its packet count (one frame per packet).
 func TestIsocPacerScalesWithPacketCount(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	require.True(t, p.wait(context.Background(), 8)) // anchor
 
 	start := time.Now()
@@ -47,7 +47,7 @@ func TestIsocPacerScalesWithPacketCount(t *testing.T) {
 // After an idle gap the credit is clamped: a burst following a pause is
 // served immediately rather than replaying the missed frames.
 func TestIsocPacerClampsAfterIdle(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	require.True(t, p.wait(context.Background(), 1))
 
 	time.Sleep(20 * time.Millisecond)
@@ -58,7 +58,7 @@ func TestIsocPacerClampsAfterIdle(t *testing.T) {
 
 // Cancellation (UNLINK / device removal) must release a waiting URB.
 func TestIsocPacerCancelsOnContext(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	require.True(t, p.wait(context.Background(), 1)) // anchor one frame ahead
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -75,7 +75,7 @@ func TestIsocPacerCancelsOnContext(t *testing.T) {
 // submission order: the first idle URB starts immediately while pipelined URBs
 // deliver at the start of their reserved slot and complete at its end.
 func TestIsocPacerReserveSerializesSlots(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	base := time.Now()
 	s1, d1 := p.reserveWindowAt(base, 10)
 	s2, d2 := p.reserveWindowAt(base, 10)
@@ -92,7 +92,7 @@ func TestIsocPacerReserveSerializesSlots(t *testing.T) {
 // re-anchor the first to now and space the second by a full slot duration so
 // back-to-back late arrivals cannot burst into the feeder queue.
 func TestIsocPacerReserveWindowPreventsLateBurst(t *testing.T) {
-	var p isocPacer
+	p := isocPacer{interval: time.Millisecond}
 	base := time.Now()
 	_, d1 := p.reserveWindowAt(base, 10)
 	late := d1.Add(9900 * time.Microsecond)
@@ -102,4 +102,13 @@ func TestIsocPacerReserveWindowPreventsLateBurst(t *testing.T) {
 	assert.Equal(t, 10*time.Millisecond, s3.Sub(s2), "second late URB must be spaced by a full 10ms slot")
 	assert.Equal(t, 10*time.Millisecond, d2.Sub(s2))
 	assert.Equal(t, 10*time.Millisecond, d3.Sub(s3))
+}
+
+func TestIsocPacerUsesEndpointServiceInterval(t *testing.T) {
+	base := time.Now()
+	p := isocPacer{interval: 125 * time.Microsecond}
+	start, due := p.reserveWindowAt(base, 10)
+	assert.Equal(t, base, start)
+	assert.Equal(t, 1250*time.Microsecond, due.Sub(start))
+	assert.Equal(t, due.Add(125*time.Microsecond), p.reserveAt(base, 1))
 }
