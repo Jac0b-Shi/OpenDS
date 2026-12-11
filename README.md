@@ -103,6 +103,7 @@ haptics_gain=10
 | `buffer` | speaker/haptics queue capacity in 10.7 ms blocks, 1–128 (default 4). The queue holds at least 12 blocks for USB warmup bursts. Values above 12 add headroom for link stalls |
 | `audio` | speaker audio toggle |
 | `haptics_gain` | haptic intensity, 10–20 |
+| `paired_device_buffer` | paired-device buffer, 16–128, default 96. Sets the USB packet pacing, independent of `buffer` |
 | `speaker_volume_percent` | speaker volume, 0–200%, default 100%. Scales on top of whatever volume the game sets |
 | `override_game_speaker_volume` | take over the in-game speaker volume: write the percentage above directly instead of following the game's output reports. Off by default |
 | `microphone_gain_db` | microphone gain, 0–50 dB, peak-limited |

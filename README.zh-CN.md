@@ -101,6 +101,7 @@ haptics_gain=10
 | `buffer`               | 扬声器/触觉队列容量，1–128 块（默认 4），每块约 10.7 ms。内部队列至少容纳 12 块以吸收 USB 预热突发数据，设为大于 12 的值可为链路卡顿留出更多余量 |
 | `audio`                | 扬声器音频开关                                                                      |
 | `haptics_gain`         | 触觉强度，10–20                                                                   |
+| `paired_device_buffer` | 合包设备缓冲，16–128，默认 96。调整 USB 传输的合包节奏，与 `buffer` 相互独立 |
 | `speaker_volume_percent` | 扬声器音量，0–200%，默认 100%。在游戏设置的手柄音量之上再缩放                              |
 | `override_game_speaker_volume` | 接管游戏内扬声器音量。开启后按上面的百分比直接写入，不再跟随游戏输出报告，默认关闭 |
 | `microphone_gain_db`   | 麦克风增益，0–50 dB，带峰值限幅                                                          |
