@@ -66,7 +66,7 @@ impl fmt::Display for ThemeMode {
 }
 
 /// 配置项，对应配置结构布局。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub commands: crate::commands::Settings,
     /// 本机 USB/IP 监听端口，默认 3241，避免占用其他 USB/IP 服务。
@@ -92,6 +92,14 @@ pub struct Config {
     /// USB 外观：0 = DualSense，1 = Xbox One，2 = PS4。
     pub usb_face: u8,
     pub auto_start: bool,
+    pub enable_bluetooth: bool,
+    pub disable_bluetooth: bool,
+    /// 音频/震动线程的 Windows 多媒体调度优先级，默认开启，更改后重启桥接生效。
+    pub multimedia_priority: bool,
+    #[cfg(feature = "paired-feedback-experiment")]
+    pub paired_device_buffer: u8,
+    pub check_updates: bool,
+    pub battery_threshold: u8,
     pub language: String,
     pub theme: ThemeMode,
     pub close_action: CloseAction,
@@ -104,8 +112,13 @@ pub struct Config {
     pub microphone_buffer_ms: u16,
     /// 0 自动（优先游戏路由，其次耳机插入状态），1 扬声器，2 耳机。
     pub audio_route: u8,
-    pub speaker_volume: u8,
-    pub headphone_volume: u8,
+    pub speaker_volume_percent: u8,
+    pub override_game_speaker_volume: bool,
+    /// 开启手动覆盖时使用的耳机音量。
+    pub headphone_override_volume: u8,
+    pub headphone_volume_override: bool,
+    /// 游戏未指定耳机音量时使用的回退值。
+    pub headphone_fallback_volume: u8,
     /// 空串表示自动选择；否则只连接指定物理 HID 路径。
     pub device_path: String,
     /// Empty selects automatic discovery; otherwise use this installation directory.
@@ -132,6 +145,13 @@ impl Default for Config {
             edge_as_ds: false,
             usb_face: 0,
             auto_start: false,
+            enable_bluetooth: false,
+            disable_bluetooth: false,
+            multimedia_priority: true,
+            #[cfg(feature = "paired-feedback-experiment")]
+            paired_device_buffer: Self::DEFAULT_PAIRED_DEVICE_BUFFER,
+            check_updates: true,
+            battery_threshold: 20,
             language: "auto".into(),
             theme: ThemeMode::System,
             close_action: CloseAction::Ask,
@@ -143,8 +163,11 @@ impl Default for Config {
             microphone_gain_db: 0,
             microphone_buffer_ms: 128,
             audio_route: 0,
-            speaker_volume: 255,
-            headphone_volume: 63,
+            speaker_volume_percent: 100,
+            override_game_speaker_volume: false,
+            headphone_override_volume: Self::DEFAULT_HEADPHONE_VOLUME,
+            headphone_volume_override: false,
+            headphone_fallback_volume: Self::DEFAULT_HEADPHONE_VOLUME,
             device_path: String::new(),
             usbip_directory: String::new(),
             hidhide_directory: String::new(),
@@ -156,11 +179,27 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 按原始实现的规则钳制所有字段。
+    const FORMAT_VERSION: u32 = 2;
+    pub const MAX_SPEAKER_VOLUME_PERCENT: u8 = 200;
+    pub const DEFAULT_HEADPHONE_VOLUME: u8 = 63;
+    pub const MAX_HEADPHONE_VOLUME: u8 = 127;
+
+    #[cfg(feature = "paired-feedback-experiment")]
+    pub const DEFAULT_PAIRED_DEVICE_BUFFER: u8 = 96;
+
+    /// 将配置值限制在支持的范围内。
     pub fn clamp(&mut self) {
+        self.speaker_volume_percent = self
+            .speaker_volume_percent
+            .min(Self::MAX_SPEAKER_VOLUME_PERCENT);
+        #[cfg(feature = "paired-feedback-experiment")]
+        if !(16..=128).contains(&self.paired_device_buffer) {
+            self.paired_device_buffer = Self::DEFAULT_PAIRED_DEVICE_BUFFER;
+        }
         if self.port == 0 {
             self.port = 3241;
         }
+        self.battery_threshold = self.battery_threshold.min(100);
         self.buffer = self.buffer.clamp(1, 128);
         self.speaker_gain = self.speaker_gain.min(7);
         self.haptics_gain = self.haptics_gain.clamp(10, 20);
@@ -170,6 +209,11 @@ impl Config {
             self.usb_face = 0;
         }
         self.audio_route = self.audio_route.min(2);
+        if self.headphone_volume_override {
+            self.headphone_override_volume = self
+                .headphone_override_volume
+                .min(Self::MAX_HEADPHONE_VOLUME);
+        }
         self.microphone_gain_db = self.microphone_gain_db.min(50);
         self.microphone_buffer_ms = self.microphone_buffer_ms.clamp(16, 512);
         if ![20, 50, 100, 200].contains(&self.monitor_sample_hz) {
@@ -222,6 +266,13 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut cfg = Self::default();
         let mut section_ok = true;
+        let mut version = 1u32;
+        let mut legacy_volume = None;
+        let mut legacy_speaker_volume = None;
+        let mut speaker_percent_seen = false;
+        let mut manual_seen = false;
+        let mut override_seen = false;
+        let mut fallback_seen = false;
         let mut unified_seen = [[false; 4]; 2];
         let mut full_color_seen = [[false; 4]; 2];
         for (i, line) in text.lines().enumerate() {
@@ -281,6 +332,13 @@ impl Config {
                 "dsx_exe" => boolean!(dsx_exe),
                 "edge_as_ds" => boolean!(edge_as_ds),
                 "usb_face" => number!(usb_face),
+                "multimedia_priority" => boolean!(multimedia_priority),
+                #[cfg(feature = "paired-feedback-experiment")]
+                "paired_device_buffer" => number!(paired_device_buffer),
+                "enable_bluetooth" => boolean!(enable_bluetooth),
+                "disable_bluetooth" => boolean!(disable_bluetooth),
+                "check_updates" => boolean!(check_updates),
+                "battery_threshold" => number!(battery_threshold),
                 "auto_start" => boolean!(auto_start),
                 "language" => cfg.language = value.to_owned(),
                 "theme" => cfg.theme = ThemeMode::parse(value),
@@ -299,8 +357,47 @@ impl Config {
                 "microphone_gain_db" => number!(microphone_gain_db),
                 "microphone_buffer_ms" => number!(microphone_buffer_ms),
                 "audio_route" => number!(audio_route),
-                "speaker_volume" => number!(speaker_volume),
-                "headphone_volume" => number!(headphone_volume),
+                "speaker_volume" => {
+                    legacy_speaker_volume = Some(value.parse::<u8>().map_err(|_| {
+                        crate::tr!(
+                            config_invalid_configuration,
+                            key = key.trim(),
+                            value = value
+                        )
+                    })?);
+                }
+                "override_game_speaker_volume" => boolean!(override_game_speaker_volume),
+                "speaker_volume_percent" => {
+                    number!(speaker_volume_percent);
+                    speaker_percent_seen = true;
+                }
+                "config_version" => {
+                    version = value
+                        .parse()
+                        .map_err(|_| crate::tr!(config_version_invalid))?;
+                    if !(1..=Self::FORMAT_VERSION).contains(&version) {
+                        return Err(crate::tr!(config_version_invalid).into());
+                    }
+                }
+                "headphone_volume" => {
+                    legacy_volume = Some(
+                        value
+                            .parse::<u8>()
+                            .map_err(|_| crate::tr!(gui_headphone_volume_must_be_0_127))?,
+                    );
+                }
+                "headphone_override_volume" => {
+                    number!(headphone_override_volume);
+                    manual_seen = true;
+                }
+                "headphone_volume_override" => {
+                    boolean!(headphone_volume_override);
+                    override_seen = true;
+                }
+                "headphone_fallback_volume" => {
+                    number!(headphone_fallback_volume);
+                    fallback_seen = true;
+                }
                 "device_path" => cfg.device_path = value.to_owned(),
                 "usbip_directory" => cfg.usbip_directory = value.to_owned(),
                 "hidhide_directory" => cfg.hidhide_directory = value.to_owned(),
@@ -334,6 +431,20 @@ impl Config {
                 _ => {}
             }
         }
+        if let Some(volume) = legacy_speaker_volume.filter(|_| !speaker_percent_seen) {
+            cfg.speaker_volume_percent = ((u16::from(volume) * 100 + 127) / 255) as u8;
+        }
+        // Before 0.4.3 headphone_volume was the fallback when a game supplied no volume.
+        if version == 1 {
+            if let Some(volume) = legacy_volume {
+                if !fallback_seen && !override_seen {
+                    cfg.headphone_fallback_volume = volume;
+                }
+                if !manual_seen {
+                    cfg.headphone_override_volume = volume.min(Self::MAX_HEADPHONE_VOLUME);
+                }
+            }
+        }
         // Unified colours were added after the per-tier palettes. A config written
         // before that has no `command_unified_N` keys, so seed each one from the
         // explicitly saved full-push tier; missing palettes keep current defaults.
@@ -351,11 +462,13 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut s = String::from("[opends]\n");
+        let mut s = format!("[opends]\nconfig_version={}\n", Self::FORMAT_VERSION);
         for (key, value) in self.commands.fields() {
             s.push_str(&format!("command_{key}={value}\n"));
         }
         macro_rules! fields { ($($field:ident),+) => { $(s.push_str(&format!("{}={}\n", stringify!($field), self.$field));)+ }; }
+        #[cfg(feature = "paired-feedback-experiment")]
+        fields!(paired_device_buffer);
         fields!(
             port,
             buffer,
@@ -368,6 +481,11 @@ impl Config {
             dsx_exe,
             edge_as_ds,
             usb_face,
+            multimedia_priority,
+            enable_bluetooth,
+            disable_bluetooth,
+            check_updates,
+            battery_threshold,
             auto_start,
             language,
             theme,
@@ -380,8 +498,11 @@ impl Config {
             microphone_gain_db,
             microphone_buffer_ms,
             audio_route,
-            speaker_volume,
-            headphone_volume,
+            speaker_volume_percent,
+            override_game_speaker_volume,
+            headphone_override_volume,
+            headphone_volume_override,
+            headphone_fallback_volume,
             device_path,
             usbip_directory,
             hidhide_directory,
@@ -447,6 +568,22 @@ impl fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "paired-feedback-experiment")]
+    #[test]
+    fn paired_buffer_accepts_each_slider_step_and_preserves_legacy_depths() {
+        assert_eq!(Config::parse("").unwrap().paired_device_buffer, 96);
+        for depth in 16..=128 {
+            let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
+            assert_eq!(config.paired_device_buffer, depth);
+        }
+        for depth in [0, 15, 129, 255] {
+            let config = Config::parse(&format!("paired_device_buffer={depth}")).unwrap();
+            assert_eq!(
+                config.paired_device_buffer,
+                Config::DEFAULT_PAIRED_DEVICE_BUFFER
+            );
+        }
+    }
     #[test]
     fn dependency_directories_round_trip_reset_and_reject_ini_injection() {
         let path = std::env::temp_dir().join(format!(
@@ -548,6 +685,68 @@ mod tests {
         assert_eq!(c.port, 3241);
         assert_eq!(c.buffer, 2);
         assert!(c.auto_start);
+    }
+
+    #[test]
+    fn legacy_headphone_fallback_survives_manual_override_and_save() {
+        let mut cfg = Config::parse("headphone_volume=24").unwrap();
+        let mut game = [0; 47];
+        assert_eq!(crate::audio_thread::audio_state(&game, &cfg, true).0[4], 24);
+        game[0] = crate::output::valid0::ALLOW_HEADPHONE_VOLUME;
+        game[4] = 0;
+        assert_eq!(crate::audio_thread::audio_state(&game, &cfg, true).0[4], 0);
+        cfg.headphone_volume_override = true;
+        cfg.headphone_override_volume = 96;
+        let path = std::env::temp_dir().join(format!(
+            "opends-volume-migration-{}.ini",
+            std::process::id()
+        ));
+        cfg.save(&path).unwrap();
+        let mut saved = Config::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            crate::audio_thread::audio_state(&game, &saved, true).0[4],
+            96
+        );
+        saved.headphone_volume_override = false;
+        assert_eq!(
+            crate::audio_thread::audio_state(&[0; 47], &saved, true).0[4],
+            24
+        );
+    }
+
+    #[test]
+    fn headphone_volume_override_is_opt_in_and_round_trips() {
+        let legacy = Config::parse("headphone_volume=200").unwrap();
+        assert!(!legacy.headphone_volume_override);
+        assert_eq!(legacy.headphone_fallback_volume, 200);
+
+        let cfg = Config::parse("headphone_volume_override=true\nheadphone_volume=200").unwrap();
+        let path =
+            std::env::temp_dir().join(format!("opends-headphones-{}.ini", std::process::id()));
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(loaded.headphone_volume_override);
+        assert_eq!(
+            loaded.headphone_override_volume,
+            Config::MAX_HEADPHONE_VOLUME
+        );
+    }
+
+    #[test]
+    fn speaker_percentage_migrates_raw_values_and_prefers_new_setting() {
+        let legacy = Config::parse("speaker_volume=128").unwrap();
+        assert_eq!(legacy.speaker_volume_percent, 50);
+        assert!(!legacy.disable_bluetooth);
+        let current = Config::parse("speaker_volume_percent=175\nspeaker_volume=0").unwrap();
+        assert_eq!(current.speaker_volume_percent, 175);
+        assert_eq!(
+            Config::parse("speaker_volume_percent=255")
+                .unwrap()
+                .speaker_volume_percent,
+            200
+        );
     }
 
     #[test]

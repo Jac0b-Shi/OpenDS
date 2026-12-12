@@ -39,6 +39,34 @@ func TestInputReportBasics(t *testing.T) {
 	assert.Equal(t, uint8(DefaultBatteryStatus), b[53])
 }
 
+func TestSyntheticInputReportUSBConnection(t *testing.T) {
+	ctx := context.Background()
+	for _, model := range []struct {
+		name string
+		edge bool
+	}{
+		{"DualSense", false},
+		{"Edge", true},
+	} {
+		t.Run(model.name, func(t *testing.T) {
+			d, err := new(nil, model.edge)
+			require.NoError(t, err)
+			report := d.HandleTransfer(ctx, 4, usbip.DirIn, nil)
+			require.Len(t, report, InputReportSize)
+			assert.Equal(t, byte(0x08), report[54])
+
+			out := make([]byte, 48)
+			out[0], out[2], out[9] = ReportIDOutput, Flag1AllowMuteLight, MuteLightOn
+			d.HandleTransfer(ctx, 3, usbip.DirOut, out)
+			assert.Equal(t, byte(0x0c), neutralReport(t, d)[54])
+
+			out[9] = MuteLightOff
+			d.HandleTransfer(ctx, 3, usbip.DirOut, out)
+			assert.Equal(t, byte(0x08), neutralReport(t, d)[54])
+		})
+	}
+}
+
 func TestInputReportButtonsAndTriggers(t *testing.T) {
 	d, err := new(nil, false)
 	require.NoError(t, err)
@@ -84,6 +112,53 @@ func TestInputReportTouchTracking(t *testing.T) {
 	var back InputState
 	require.NoError(t, back.UnmarshalBinary(wire))
 	assert.Equal(t, uint8(0x2A), back.Touch1Tracking)
+}
+
+func TestSyntheticTouchIDsResolveUnspecifiedCollision(t *testing.T) {
+	d, err := NewEdge(nil)
+	require.NoError(t, err)
+	s := NewInputState()
+	report := func() []byte {
+		d.UpdateInputState(s)
+		return neutralReport(t, d)
+	}
+
+	// Zero is a valid supplied ID and remains unchanged for a single contact.
+	s.Touch2Active = true
+	assert.Equal(t, byte(0), report()[37])
+
+	// The contact that arrives second takes the fallback ID.
+	s.Touch1Active = true
+	b := report()
+	id := b[33]
+	require.NotZero(t, id)
+	assert.Equal(t, byte(0), b[37])
+	assert.Equal(t, id, report()[33])
+
+	// Preserve an explicit ID even when it conflicts with a fallback.
+	s.Touch2Tracking = id
+	b = report()
+	assert.Equal(t, id, b[37])
+	newID := b[33]
+	require.NotZero(t, newID)
+	assert.NotEqual(t, id, newID)
+
+	s.Touch2Active = false
+	assert.Equal(t, newID, report()[33])
+	s.Touch1Active = false
+	assert.Equal(t, newID|TouchInactiveMask, report()[33])
+
+	// A new pair gets a new fallback, while explicit distinct IDs pass through.
+	s.Touch1Active, s.Touch2Active = true, true
+	s.Touch2Tracking = 0
+	b = report()
+	assert.Equal(t, byte(0), b[33])
+	assert.NotEqual(t, newID, b[37])
+	assert.NotZero(t, b[37])
+	s.Touch1Tracking, s.Touch2Tracking = 0x12, 0x34
+	b = report()
+	assert.Equal(t, byte(0x12), b[33])
+	assert.Equal(t, byte(0x34), b[37])
 }
 
 func TestInputReportSeqAdvances(t *testing.T) {

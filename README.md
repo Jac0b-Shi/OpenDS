@@ -59,7 +59,15 @@ The GUI covers everyday use. The commands are for scripting, batch changes, and 
 .\opends.exe list         # list paired Bluetooth controllers
 .\opends.exe doctor       # check dependencies
 .\opends.exe restore      # restore a hidden controller
+.\opends.exe stop         # ask the running instance to stop bridging
+.\opends.exe quit         # ask the running instance to exit
 ```
+
+`stop` and `quit` go over a local named pipe to the running instance, so they need no extra privileges; with nothing running they report an error.
+
+## Checking for updates
+
+**Check for updates** in Diagnostics queries GitHub and Gitee once each and keeps the higher version. When a newer release exists it offers to open the release page — nothing is downloaded or replaced automatically.
 
 ## Dependencies
 
@@ -94,8 +102,8 @@ Settings default to `%LOCALAPPDATA%\OpenDS\opends.ini`. An `opends.ini` next to 
 
 ```ini
 [ds5]
-port=3240
-buffer=64
+port=3241
+buffer=4
 audio=1
 haptics_gain=10
 ```
@@ -103,9 +111,12 @@ haptics_gain=10
 | Key | Meaning |
 | --- | --- |
 | `port` | virtual device port |
-| `buffer` | audio buffer blocks, 16–128. About 10.7 ms each: 64 blocks ≈ 683 ms, 128 ≈ 1.37 s when full. Larger survives stalls, at the cost of sound lagging the picture |
+| `buffer` | speaker/haptics queue capacity in 10.7 ms blocks, 1–128 (default 4). The queue holds at least 12 blocks for USB warmup bursts. Values above 12 add headroom for link stalls |
 | `audio` | speaker audio toggle |
 | `haptics_gain` | haptic intensity, 10–20 |
+| `paired_device_buffer` | paired-device buffer, 16–128, default 96. Sets the USB packet pacing, independent of `buffer` |
+| `speaker_volume_percent` | speaker volume, 0–200%, default 100%. Scales on top of whatever volume the game sets |
+| `override_game_speaker_volume` | take over the in-game speaker volume: write the percentage above directly instead of following the game's output reports. Off by default |
 | `microphone_gain_db` | microphone gain, 0–50 dB, peak-limited |
 | `microphone_buffer_ms` | microphone jitter buffer, 16–512 ms |
 | `monitor_sample_hz` | monitor sample rate, 20 / 50 / 100 / 200 |
@@ -147,11 +158,13 @@ Start OpenDS before launching the game. Games usually probe the controller type 
 
 **Rumble but no sound**
 
-The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. Make sure `audio=1`.
+The controller speaker has its own volume, set by the game through the output report. Without a game-side option it keeps its previous level. `speaker_volume_percent` scales on top of that: 100% leaves it alone, up to 200% boosts it, 0 mutes.
+
+If a game's own volume setting does nothing or keeps jumping, turn on **Take over the in-game speaker volume** (`override_game_speaker_volume`): OpenDS then writes its own percentage and ignores the values the game sends. Make sure `audio=1`.
 
 **Audio stutters**
 
-Raise `buffer`, for example to 96 or 128.
+Start with the default `buffer` of 4. Playback starts with one block available, and automatic pacing and backlog trimming keep steady-state latency low. If audio or haptics break up during link stalls, try 16 or 32 to give the queue more headroom.
 
 **Steam games misbehave**
 

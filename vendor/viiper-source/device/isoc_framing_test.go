@@ -3,9 +3,12 @@ package device_test
 import (
 	"context"
 	"encoding/binary"
+	"io"
+	"net"
 	"testing"
 	"time"
 
+	"github.com/DualSenseClient/VIIPER/device/dualsense"
 	"github.com/DualSenseClient/VIIPER/internal/server/api"
 	"github.com/DualSenseClient/VIIPER/internal/server/api/handler"
 	"github.com/DualSenseClient/VIIPER/usbip"
@@ -208,4 +211,232 @@ func TestIsocFramingKeepsStreamInSync(t *testing.T) {
 	// Plain control + interrupt traffic on the same stream proves framing held.
 	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 0, nil, &setup))
 	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 4, nil, nil))
+
+	// Pipelined isochronous OUT URBs must deliver the first idle URB immediately
+	// at its reserved slot start (avoiding a full URB-duration delay), pace
+	// subsequent pipelined URBs to their own slot start (preventing queue bursts),
+	// and pace host RET_SUBMIT completions to each slot end in submission order.
+	speakerDevice, ok := b.Devices()[0].(*dualsense.DualSense)
+	require.True(t, ok)
+	speakerCh, unsub := speakerDevice.SubscribeSpeaker()
+	defer unsub()
+	const outURBs = 2
+	const outPktsPerURB = 30
+	const outPktBytes = 384
+	startOut := time.Now()
+	require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
+	type timedSpeakerEv struct {
+		ev dualsense.SpeakerEvent
+		at time.Duration
+	}
+	deliveredCh := make(chan timedSpeakerEv, outURBs)
+	stopCapture := make(chan struct{})
+	captureDone := make(chan struct{})
+	go func() {
+		defer close(captureDone)
+		for i := 0; i < outURBs; i++ {
+			select {
+			case ev := <-speakerCh:
+				deliveredCh <- timedSpeakerEv{ev: ev, at: time.Since(startOut)}
+			case <-stopCapture:
+				return
+			}
+		}
+	}()
+	for i := uint32(0); i < outURBs; i++ {
+		payload := make([]byte, outPktsPerURB*outPktBytes)
+		payload[0] = byte(0xA0 + i)
+		cmd := usbip.CmdSubmit{
+			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 20000 + i, Dir: usbip.DirOut, Ep: 1},
+			TransferBufferLen: uint32(len(payload)),
+			NumberOfPackets:   outPktsPerURB,
+		}
+		require.NoError(t, cmd.Write(imp.Conn))
+		_, err := imp.Conn.Write(payload)
+		require.NoError(t, err)
+		descriptors := make([]byte, outPktsPerURB*16)
+		for j := uint32(0); j < outPktsPerURB; j++ {
+			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
+			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
+		}
+		_, err = imp.Conn.Write(descriptors)
+		require.NoError(t, err)
+	}
+	var deliveryTimes [outURBs]time.Duration
+	for i := 0; i < outURBs; i++ {
+		select {
+		case got := <-deliveredCh:
+			deliveryTimes[i] = got.at
+			require.False(t, got.ev.Reset)
+			require.Len(t, got.ev.PCM, outPktsPerURB*outPktBytes)
+			require.Equal(t, byte(0xA0+i), got.ev.PCM[0], "isochronous OUT payloads must arrive in submission order")
+		case <-time.After(150 * time.Millisecond):
+			close(stopCapture)
+			<-captureDone
+			t.Fatalf("isochronous OUT payload %d did not arrive in time", i)
+		}
+	}
+	<-captureDone
+	assert.Less(t, deliveryTimes[0], 20*time.Millisecond, "first idle 30ms OUT URB must deliver immediately at slot start")
+	assert.GreaterOrEqual(t, deliveryTimes[1]-deliveryTimes[0], 20*time.Millisecond, "second pipelined 30ms OUT URB must wait for its reserved slot start instead of bursting")
+	assert.Less(t, deliveryTimes[1], 55*time.Millisecond, "second OUT URB must deliver before its 60ms slot completion")
+	for i := 0; i < outURBs; i++ {
+		header := make([]byte, 48)
+		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
+		require.Equal(t, uint32(20000+i), binary.BigEndian.Uint32(header[4:8]), "isochronous OUT completions must finish in submission order")
+		require.Equal(t, uint32(outPktsPerURB*outPktBytes), binary.BigEndian.Uint32(header[24:28]))
+		descriptors := make([]byte, outPktsPerURB*16)
+		require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
+	}
+	assert.GreaterOrEqual(t, time.Since(startOut), 55*time.Millisecond, "60 OUT frames must still pace host RET_SUBMIT completions")
+
+	// Unlinking a future pipelined OUT URB before its reserved slot start must
+	// suppress both device delivery and RET_SUBMIT, returning only RET_UNLINK.
+	for i := uint32(0); i < 2; i++ {
+		payload := make([]byte, outPktsPerURB*outPktBytes)
+		payload[0] = byte(0xB0 + i)
+		cmd := usbip.CmdSubmit{
+			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 21000 + i, Dir: usbip.DirOut, Ep: 1},
+			TransferBufferLen: uint32(len(payload)),
+			NumberOfPackets:   outPktsPerURB,
+		}
+		require.NoError(t, cmd.Write(imp.Conn))
+		_, err := imp.Conn.Write(payload)
+		require.NoError(t, err)
+		descriptors := make([]byte, outPktsPerURB*16)
+		for j := uint32(0); j < outPktsPerURB; j++ {
+			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
+			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
+		}
+		_, err = imp.Conn.Write(descriptors)
+		require.NoError(t, err)
+	}
+	unlink := usbip.CmdUnlink{
+		Basic:        usbip.HeaderBasic{Command: usbip.CmdUnlinkCode, Seqnum: 21099},
+		UnlinkSeqnum: 21001,
+	}
+	require.NoError(t, unlink.Write(imp.Conn))
+	select {
+	case ev := <-speakerCh:
+		require.Equal(t, byte(0xB0), ev.PCM[0], "first URB must still deliver")
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("first URB did not deliver")
+	}
+	// Expect RET_UNLINK (21099) and RET_SUBMIT (21000), never RET_SUBMIT (21001).
+	var sawUnlink, sawFirstRet bool
+	for !(sawUnlink && sawFirstRet) {
+		header := make([]byte, 48)
+		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
+		cmdCode := binary.BigEndian.Uint32(header[0:4])
+		seq := binary.BigEndian.Uint32(header[4:8])
+		switch cmdCode {
+		case usbip.RetUnlinkCode:
+			require.Equal(t, uint32(21099), seq)
+			sawUnlink = true
+		case usbip.RetSubmitCode:
+			require.Equal(t, uint32(21000), seq, "unlinked URB 21001 must not emit RET_SUBMIT")
+			descriptors := make([]byte, outPktsPerURB*16)
+			require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
+			sawFirstRet = true
+		default:
+			t.Fatalf("unexpected reply cmd 0x%x seq %d", cmdCode, seq)
+		}
+	}
+	select {
+	case ev := <-speakerCh:
+		t.Fatalf("unlinked URB 21001 must not deliver PCM (got first byte 0x%02x)", ev.PCM[0])
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Follow-up control transfer past 21001's 60ms deadline proves no late
+	// duplicate RET_SUBMIT(21001) appeared on the wire.
+	require.NoError(t, usbipClient.Submit(imp.Conn, usbip.DirIn, 0, nil, &setup))
+	require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
+
+	// SET_INTERFACE must fence old pipelined OUT workers before publishing Reset,
+	// retire still-pending URBs with -ECONNRESET, and prevent stale PCM from
+	// delivering into the reopened stream.
+	for i := uint32(0); i < 2; i++ {
+		payload := make([]byte, outPktsPerURB*outPktBytes)
+		payload[0] = byte(0xC0 + i)
+		cmd := usbip.CmdSubmit{
+			Basic:             usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 22000 + i, Dir: usbip.DirOut, Ep: 1},
+			TransferBufferLen: uint32(len(payload)),
+			NumberOfPackets:   outPktsPerURB,
+		}
+		require.NoError(t, cmd.Write(imp.Conn))
+		_, err := imp.Conn.Write(payload)
+		require.NoError(t, err)
+		descriptors := make([]byte, outPktsPerURB*16)
+		for j := uint32(0); j < outPktsPerURB; j++ {
+			binary.BigEndian.PutUint32(descriptors[j*16:j*16+4], j*outPktBytes)
+			binary.BigEndian.PutUint32(descriptors[j*16+4:j*16+8], outPktBytes)
+		}
+		_, err = imp.Conn.Write(descriptors)
+		require.NoError(t, err)
+	}
+	// Send SET_INTERFACE (interface 1, alt 1 -> open/re-alternate speaker) right after queueing.
+	openSpk := usbip.CmdSubmit{
+		Basic: usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 22099, Dir: usbip.DirOut, Ep: 0},
+		Setup: [8]byte{0x01, 0x0b, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00},
+	}
+	require.NoError(t, openSpk.Write(imp.Conn))
+	// Expect aborted RET_SUBMITs for 22000 and 22001 (status -104) before SET_INTERFACE (22099).
+	var sawResetRet bool
+	aborted := 0
+	for !sawResetRet {
+		header := make([]byte, 48)
+		require.NoError(t, usbip.ReadExactly(imp.Conn, header))
+		require.Equal(t, uint32(usbip.RetSubmitCode), binary.BigEndian.Uint32(header[0:4]))
+		seq := binary.BigEndian.Uint32(header[4:8])
+		status := int32(binary.BigEndian.Uint32(header[20:24]))
+		switch seq {
+		case 22000, 22001:
+			require.Equal(t, int32(-104), status, "SET_INTERFACE must retire pending OUT URB %d with -ECONNRESET", seq)
+			descriptors := make([]byte, outPktsPerURB*16)
+			require.NoError(t, usbip.ReadExactly(imp.Conn, descriptors))
+			aborted++
+		case 22099:
+			require.Zero(t, status)
+			require.Equal(t, 2, aborted, "pending OUT URBs must retire before SET_INTERFACE completes")
+			sawResetRet = true
+		default:
+			t.Fatalf("unexpected RET_SUBMIT seq %d", seq)
+		}
+	}
+	// Drain up to Reset and verify no stale 0xC1 PCM arrives after Reset.
+	sawResetEv := false
+	for !sawResetEv {
+		select {
+		case ev := <-speakerCh:
+			if ev.Reset {
+				sawResetEv = true
+			} else {
+				require.NotEqual(t, byte(0xC1), ev.PCM[0], "fenced future URB 0xC1 must not deliver")
+			}
+		case <-time.After(150 * time.Millisecond):
+			t.Fatal("expected speaker Reset event from SET_INTERFACE")
+		}
+	}
+	select {
+	case ev := <-speakerCh:
+		t.Fatalf("stale PCM delivered after SET_INTERFACE reset (reset=%v, first=0x%02x)", ev.Reset, ev.PCM[0])
+	case <-time.After(60 * time.Millisecond):
+	}
+	t.Run("disconnect with a pending isochronous OUT", func(t *testing.T) {
+		// Half-close so we can still detect a spurious abort reply on the wire.
+		const packets = 64
+		cmd := usbip.CmdSubmit{
+			Basic:           usbip.HeaderBasic{Command: usbip.CmdSubmitCode, Seqnum: 23000, Dir: usbip.DirOut, Ep: 1},
+			NumberOfPackets: packets,
+		}
+		require.NoError(t, imp.Conn.SetDeadline(time.Now().Add(2*time.Second)))
+		require.NoError(t, cmd.Write(imp.Conn))
+		_, err := imp.Conn.Write(make([]byte, packets*16))
+		require.NoError(t, err)
+		require.NoError(t, imp.Conn.(*net.TCPConn).CloseWrite())
+		var reply [1]byte
+		n, err := imp.Conn.Read(reply[:])
+		require.Zero(t, n)
+		require.ErrorIs(t, err, io.EOF)
+	})
 }

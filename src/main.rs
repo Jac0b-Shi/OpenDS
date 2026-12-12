@@ -3,6 +3,12 @@
     all(windows, not(debug_assertions), not(test)),
     windows_subsystem = "windows"
 )]
+#[cfg(test)]
+mod alloc_probe;
+#[cfg(test)]
+#[global_allocator]
+static ALLOC_COUNTER: alloc_probe::Counting = alloc_probe::Counting;
+
 #[cfg(windows)]
 mod appearance;
 #[cfg_attr(target_os = "linux", path = "linux/attach.rs")]
@@ -21,6 +27,8 @@ mod bridge;
 mod command_recording;
 mod commands;
 mod config;
+#[cfg(windows)]
+mod control;
 #[cfg_attr(target_os = "linux", path = "linux/dependencies.rs")]
 mod dependencies;
 #[cfg_attr(target_os = "linux", path = "linux/dependency_paths.rs")]
@@ -67,6 +75,8 @@ mod startup;
 mod theme_controls;
 #[cfg(windows)]
 mod theme_dialog;
+#[cfg(windows)]
+mod updates;
 mod viiper;
 
 #[cfg(windows)]
@@ -116,6 +126,16 @@ fn cli() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str).unwrap_or("gui");
     match command {
+        "stop" | "quit" => {
+            if args.len() != 2 {
+                return Err(crate::tr!(main_control_usage).into());
+            }
+            return control::send(if command == "stop" {
+                control::Command::Stop
+            } else {
+                control::Command::Quit
+            });
+        }
         "language" => {
             if args.get(2).map(String::as_str) != Some("check") || args.len() != 4 {
                 return Err(crate::tr!(language_check_usage).into());
@@ -166,8 +186,9 @@ fn cli() -> Result<(), String> {
         }
         "--help" | "-h" | "help" => {
             println!(
-                "{}",
-                crate::tr!(main_opends_opends_gui_settings_and_tray_default)
+                "{}\n{}",
+                crate::tr!(main_opends_opends_gui_settings_and_tray_default),
+                crate::tr!(main_control_usage)
             );
             return Ok(());
         }
@@ -255,6 +276,8 @@ fn cli() -> Result<(), String> {
         None => None,
     };
     let mut controller = bridge::BridgeController::default();
+    let mut control = control::Server::new()
+        .map_err(|e| crate::tr!(main_control_server_failed, error = e.to_string()))?;
     controller.start(cfg, limit)?;
     *CONSOLE_STATE
         .write()
@@ -262,6 +285,16 @@ fn cli() -> Result<(), String> {
         Some(controller.state.clone());
     unsafe {
         SetConsoleCtrlHandler(Some(console_stop), 1);
+    }
+    loop {
+        controller.poll();
+        if control.poll(&mut controller)
+            || (controller.is_idle() && !control.has_request())
+            || shutdown::ending()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
     controller.wait();
     unsafe {

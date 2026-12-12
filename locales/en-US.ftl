@@ -27,10 +27,18 @@ bridge-connection-resource-busy = Windows returned error 170 (resource in use) w
     Final error: { $error }
     Another program may already be accessing the physical controller or changing its protocol state. This does not identify the responsible process.
     Exit the game and other controller tools, reconnect with PS, and establish a stable OpenDS bridge before restarting the game.
+bridge-connection-resource-busy-hidden = Windows returned error 170 (resource in use) while reading the physical controller's feature reports, and this connection attempt then failed.
+    Final error: { $error }
+    If the controller was already connected before starting the bridge, a running game or Steam may still hold an existing handle (HidHide cannot revoke already-open handles). Keep the bridge running and press PS to reconnect once so HidHide pre-cloaking can block new opens.
+    If it still fails after reconnecting, close other controller tools or establish a stable bridge before launching the game.
 bridge-connection-lost-immediately = The Bluetooth controller disconnected { $milliseconds } ms after the bridge connected.
     Error: { $error }
     Possible causes include another application accessing the physical controller, a Bluetooth link or power problem, or conflicting controller output. This error alone does not identify the cause.
-    Exit the game and other controller tools, reconnect the controller, and start OpenDS first. Wait for a stable connection before starting the game. Some games enable full feedback only when the controller is present at launch.
+    Enable "Hide physical device" (HidHide) and start the bridge before pressing PS to connect, or exit the game and other controller tools, reconnect the controller, and wait for a stable bridge before launching the game. Some games enable full feedback only when the controller is present at launch.
+bridge-connection-lost-immediately-hidden = The Bluetooth controller disconnected { $milliseconds } ms after the bridge connected.
+    Error: { $error }
+    HidHide pre-cloaking is active, but it cannot revoke handles opened before the bridge started. If the controller was already connected while a game or Steam was running, you usually do not need to exit the game—keep the bridge running and press PS to reconnect once.
+    If it disconnects repeatedly after reconnecting, check Bluetooth signal/battery, other controller tools, or start a stable bridge before launching the game. Some games enable full feedback only when the controller is present at launch.
 bridge-connection-lost = The Bluetooth connection was lost after { $seconds } seconds.
     Error: { $error }
     Check the controller battery, Bluetooth signal, and other controller tools. Press PS to reconnect. If the problem occurs when starting a game, exit it and establish the bridge before restarting the game.
@@ -188,8 +196,11 @@ bridge-output-thread-failed-unexpectedly-stopping-the-session = Output thread fa
 bridge-could-not-remove-virtual-device-check-the = Could not remove virtual device. Check the UDE driver.
 bridge-the-selected-bluetooth-dualsense-was-not-found = The selected Bluetooth DualSense was not found. Check its connection and HidHide whitelist.
 bridge-waiting-for-bluetooth-dualsense = Waiting for Bluetooth DualSense…
+bridge-saved-controller-hidden-before-waiting = The selected Bluetooth controller was hidden before connecting.
+bridge-lightbar-feedback = Lightbar feedback: flags { $flags }, fade { $fade }, brightness { $brightness }, RGB { $rgb }, successful Bluetooth lightbar writes { $writes }.
+bridge-could-not-remember-controller = Could not remember the last connected controller: { $error }
 bridge-input-released-waiting-to-reconnect = Input released; waiting to reconnect
-bridge-input-probe-timeout = The Bluetooth device opened but did not provide valid controller input. Hiding and virtual device creation have been deferred. Check the Bluetooth connection and whether another controller application is taking control.
+bridge-input-probe-timeout = The Bluetooth device opened but did not provide valid controller input. Virtual device creation has been deferred. Check the Bluetooth connection and whether another controller application is taking control.
 # Parameters: $seconds
 bridge-retry-backoff = Repeated connection failures; retrying in { $seconds } seconds to reduce device reconnections. If Steam is running, check its Desktop Layout and Guide Button Chord settings.
 # Parameters: $pid
@@ -202,6 +213,7 @@ bridge-could-not-read-feature-0x-retrying = Could not read feature 0x{ $report }
 bridge-could-not-obtain-physical-feature-0x-no = Could not obtain physical feature 0x{ $report }; no incomplete virtual identity was created
 bridge-could-not-start-the-usb-server-check = Could not start the USB server. Check the UDE driver and port availability.
 bridge-could-not-create-virtual-dualsense = Could not create virtual DualSense
+bridge-viiper-does-not-support-edge-profile = This VIIPER build cannot create a native DualSense Edge. Use the DLL included with this release.
 bridge-viiper-does-not-support-the-usb-audio = VIIPER does not support the USB audio identity profile. Use the DLL from this release.
 # Parameters: $firmware, $protocol
 bridge-physical-controller-firmware-audio-protocol = Physical controller: firmware { $firmware }, audio protocol { $protocol }
@@ -234,6 +246,8 @@ bridge-microphone-audio-flags-header-opus-packets-decoded = Microphone: audio fl
 bridge-diagnostics-full-input-simple-input-gyro-game = Diagnostics: full input={ $full } simple input={ $simple } gyro={ $gyro }; game feedback={ $callbacks } nonzero rumble={ $rumble } native haptics={ $haptics } audio callbacks={ $audio }; flags={ $flags } motors=({ $motor_left }, { $motor_right }) Bluetooth writes={ $outputs } write failures={ $failures }
 # Parameters: $bytes, $rejected, $nonzero, $failures
 bridge-audio-batches-max-b-rejected-nonzero-encoding = Audio batches: max={ $bytes } B rejected={ $rejected } nonzero={ $nonzero } encoding failures={ $failures }
+# Parameters: $mmcss, $wake, $encode, $write, $pcm_contention, $pcm_overflow, $haptics_contention, $haptics_overflow
+bridge-feedback-metrics = Feedback: MMCSS={ $mmcss } wake max={ $wake } µs encode max={ $encode } µs HID write max={ $write } µs; PCM contention={ $pcm_contention } overflow={ $pcm_overflow } haptics contention={ $haptics_contention } overflow={ $haptics_overflow }; writes over one period: combined { $slow_audio }, other { $slow_control }
 
 ## config
 
@@ -286,6 +300,8 @@ gui-stop = Stop
 gui-save-settings = Save settings
 gui-refresh-devices = Refresh devices
 gui-microphone-test = Microphone test…
+gui-native-haptics-test = Test native haptics (1 s)
+gui-classic-rumble-test = Test classic rumble (1 s)
 gui-restore-controller-visibility = Restore controller visibility
 gui-minimize-to-tray = Minimize to tray
 gui-exit-opends = Exit OpenDS
@@ -337,8 +353,13 @@ gui-ready-start-bridging-to-see-connection-and = Ready. Start bridging to see co
 gui-on-close = On close
 gui-physical-controller = Physical controller
 gui-audio-output = Audio output
-gui-speaker-volume-0-255 = Speaker volume · 0–255
+gui-override-headphone-volume = Override 3.5 mm volume (0–127)
+gui-headphone-fallback = Headphone volume when unset by game (0–127)
+gui-override-game-speaker-volume = Override in-game speaker volume
+gui-speaker-volume-percent = Speaker volume (0–200%)
 gui-haptics-gain-10-20 = Haptics gain · 10–20
+gui-haptics-strength = Native haptics strength
+gui-haptics-original-strength = 100% (original)
 # Parameters: $gain
 gui-microphone-db-0-50 = Microphone +{ $gain } dB · 0–50
 gui-local-service-port = Local service port
@@ -350,7 +371,8 @@ gui-stopping-the-bridge-restores-the-hiding-settings = Stopping the bridge resto
 gui-application-log = Application log
 gui-port-must-be-1-65535 = Port must be 1–65535
 gui-buffer-must-be-1-128-blocks = Buffer must be 1–128 blocks
-gui-speaker-volume-must-be-0-255 = Speaker volume must be 0–255
+gui-speaker-volume-must-be-0-200 = Enter a whole-number speaker volume from 0 to 200%.
+gui-headphone-volume-must-be-0-127 = 3.5 mm headphone volume must be 0–127
 gui-haptics-gain-must-be-10-20 = Haptics gain must be 10–20
 gui-port-buffer-or-haptics-gain-is-out = Port, buffer or haptics gain is out of range
 gui-driver-installation-is-in-progress-wait-for = Driver installation is in progress. Wait for it to finish before starting the bridge.
@@ -469,6 +491,10 @@ main-windows-sign-in-startup = Windows sign-in startup: { $state }
 main-enabled = Enabled
 main-disabled = Disabled
 main-opends-opends-gui-settings-and-tray-default = OpenDS
+main-control-usage = Usage: opends stop | opends quit
+main-control-server-failed = Could not open the local OpenDS control endpoint: { $error }
+main-control-request-failed = Could not complete the command on the running instance: { $error }
+main-control-cleanup-failed = The running instance reported a bridge cleanup error. Check the OpenDS log.
     { "  " }opends gui                 Settings and tray (default)
     { "  " }opends bridge [seconds]    Run bridge; omit or use 0 to run continuously, Ctrl+C to stop
     { "  " }opends restore             Recover an unfinished HidHide session
@@ -713,3 +739,43 @@ command-group-separator = Separators
 command-group-colors = Colors and theme palettes
 
 command-distinguish-strength = Distinguish strength
+
+gui-enable-bluetooth = Turn on Bluetooth when the bridge starts
+gui-disable-bluetooth = Turn off Bluetooth when the bridge ends
+
+gui-battery-threshold = Low battery notification threshold (%; 0 disables)
+
+gui-battery-threshold-error = Enter a battery threshold from 0 to 100.
+
+gui-battery-low = DualSense battery low
+
+bridge-bluetooth-enable-failed = Could not turn on Bluetooth. Check radio permissions or turn it on manually.
+bridge-bluetooth-disable-failed = Could not turn off Bluetooth. Check radio permissions or turn it off manually.
+
+gui-multimedia-priority = Prioritize audio and haptics
+
+config-version-invalid = Unsupported configuration file version.
+
+gui-paired-device-buffer = Paired device buffer (applies immediately)
+settings-device-connection = Device and connection
+settings-audio-microphone = Audio and microphone
+settings-haptic-buffer = Haptics and buffering
+settings-feedback-tests = Feedback tests
+settings-language-appearance = Language and appearance
+settings-startup-tray = Startup and tray
+settings-notifications = Notifications
+settings-microphone-gain = Microphone gain
+
+check-updates = Check for updates
+
+update-available = Update available
+
+update-title = New version available
+
+update-current = Current version
+
+update-latest = New version
+
+update-github = Download on GitHub
+
+update-gitee = Download on Gitee (recommended in China)

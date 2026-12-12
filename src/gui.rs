@@ -58,6 +58,11 @@ struct Controls {
     install_status: nwg::TextBox,
     tips: nwg::Tooltip,
     logs: nwg::TextBox,
+    enable_bluetooth: nwg::CheckBox,
+    disable_bluetooth: nwg::CheckBox,
+    check_updates: nwg::CheckBox,
+    update_available: nwg::Button,
+    battery_threshold: nwg::TextInput,
     auto_start: nwg::CheckBox,
     start_on_login: nwg::CheckBox,
     reconnect: nwg::CheckBox,
@@ -66,12 +71,23 @@ struct Controls {
     haptics: nwg::CheckBox,
     microphone: nwg::CheckBox,
     audio_test: nwg::Button,
+    native_haptics_test: nwg::Button,
+    classic_rumble_test: nwg::Button,
     route: nwg::ComboBox<String>,
     device: nwg::ComboBox<String>,
     buffer: nwg::TextInput,
     port: nwg::TextInput,
     speaker: nwg::TextInput,
-    haptic_gain: nwg::TextInput,
+    speaker_override: nwg::CheckBox,
+    headphone: nwg::TextInput,
+    fallback: nwg::TextInput,
+    multimedia_priority: nwg::CheckBox,
+    #[cfg(feature = "paired-feedback-experiment")]
+    paired_device_buffer: nwg::TrackBar,
+    #[cfg(feature = "paired-feedback-experiment")]
+    paired_device_buffer_input: nwg::TextInput,
+    headphone_override: nwg::CheckBox,
+    haptic_gain: nwg::ComboBox<String>,
     mic_gain: nwg::TrackBar,
     mic_buffer: nwg::ComboBox<String>,
     close_action: nwg::ComboBox<String>,
@@ -104,11 +120,13 @@ struct Controls {
 struct App {
     ui: Controls,
     controller: RefCell<BridgeController>,
+    control: RefCell<Option<crate::control::Server>>,
     config: RefCell<Config>,
     path: PathBuf,
     devices: RefCell<Vec<String>>,
     mic_buffers: Vec<u16>,
     languages: RefCell<Vec<crate::i18n::Language>>,
+    saved_login: Cell<bool>,
     initial_language: String,
     language_files_changed: Cell<bool>,
     exiting: Cell<bool>,
@@ -118,10 +136,15 @@ struct App {
     fonts: RefCell<theme::Fonts>,
     battery: Rc<Cell<crate::battery::Display>>,
     battery_tip: RefCell<Option<crate::battery_ui::Tooltip>>,
+    battery_alert: Cell<crate::battery::LowBatteryAlert>,
     battery_observed: Cell<crate::battery::View>,
+    releases: RefCell<Option<std::sync::mpsc::Receiver<crate::updates::Version>>>,
+    latest: Cell<Option<crate::updates::Version>>,
     battery_preview: Cell<Option<u8>>,
     placement: RefCell<theme::ControlLayout>,
     last_logs: RefCell<String>,
+    displayed_log_revision: Cell<Option<u64>>,
+    displayed_issue: RefCell<Option<crate::bridge::ConnectionIssue>>,
     smoke_deadline: Cell<Option<std::time::Instant>>,
     dependency_attention: Cell<bool>,
     connection_issue_visible: Cell<bool>,
@@ -134,6 +157,8 @@ struct App {
     installation: RefCell<Option<crate::dependencies::Installation>>,
     monitor_view: RefCell<Option<crate::monitor_view::MonitorView>>,
     audio_test_view: RefCell<Option<crate::audio_test_view::Dialog>>,
+    #[cfg(feature = "paired-feedback-experiment")]
+    syncing_paired_buffer: Cell<bool>,
 }
 impl Deref for App {
     type Target = Controls;
@@ -146,6 +171,26 @@ impl DerefMut for App {
         &mut self.ui
     }
 }
+// Shell_NotifyIconW reserves 64 UTF-16 units including the terminator.
+fn tray_title(title: &str) -> &str {
+    let mut units = 0;
+    for (index, ch) in title.char_indices() {
+        units += ch.len_utf16();
+        if units > 63 {
+            return &title[..index];
+        }
+    }
+    title
+}
+
+#[test]
+fn tray_title_preserves_whole_characters_at_the_shell_limit() {
+    let prefix = "中".repeat(62);
+    assert_eq!(tray_title(&format!("{prefix}🎮")), prefix);
+    let exact = format!("{}🎮", "a".repeat(61));
+    assert_eq!(tray_title(&exact), exact);
+}
+
 fn check(v: bool) -> nwg::CheckBoxState {
     if v {
         nwg::CheckBoxState::Checked
@@ -182,14 +227,24 @@ impl App {
         nwg::init().map_err(|e| e.to_string())?;
         let dpi = unsafe { crate::gui_theme::system_dpi() }.max(96);
         let fonts = theme::Fonts::new(dpi)?;
+        let control = if smoke {
+            None
+        } else {
+            Some(
+                crate::control::Server::new()
+                    .map_err(|e| crate::tr!(main_control_server_failed, error = e.to_string()))?,
+            )
+        };
         let mut a = Self {
             ui: Controls::default(),
             controller: RefCell::new(BridgeController::default()),
+            control: RefCell::new(control),
             config: RefCell::new(cfg.clone()),
             path,
             devices: RefCell::new(vec![]),
             mic_buffers: vec![],
             languages: RefCell::new(vec![]),
+            saved_login: Cell::new(crate::startup::enabled().unwrap_or(false)),
             initial_language: cfg.language.clone(),
             language_files_changed: Cell::new(false),
             exiting: Cell::new(false),
@@ -199,10 +254,15 @@ impl App {
             fonts: RefCell::new(fonts),
             battery: Rc::new(Cell::new(crate::battery::Display::default())),
             battery_tip: RefCell::new(None),
+            battery_alert: Cell::default(),
             battery_observed: Cell::new(crate::battery::View::default()),
+            releases: RefCell::default(),
+            latest: Cell::default(),
             battery_preview: Cell::new(None),
             placement: RefCell::new(theme::ControlLayout::default()),
             last_logs: RefCell::new(String::new()),
+            displayed_log_revision: Cell::new(None),
+            displayed_issue: RefCell::new(None),
             smoke_deadline: Cell::new(None),
             dependency_attention: Cell::new(false),
             connection_issue_visible: Cell::new(false),
@@ -215,6 +275,8 @@ impl App {
             installation: RefCell::new(None),
             monitor_view: RefCell::new(None),
             audio_test_view: RefCell::new(None),
+            #[cfg(feature = "paired-feedback-experiment")]
+            syncing_paired_buffer: Cell::new(false),
         };
         let resources = nwg::EmbedResource::load(None).map_err(|e| e.to_string())?;
         a.ui.icon = nwg::Icon::from_embed(&resources, Some(1), None).map_err(|e| e.to_string())?;
@@ -225,9 +287,23 @@ impl App {
             .build(&mut a.ui.taskbar_icon)
             .map_err(|e| e.to_string())?;
         let build = (|| -> Result<(), nwg::NwgError> {
+            let mut work: RECT = unsafe { std::mem::zeroed() };
+            unsafe {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+            }
+            let available = (work.right - work.left, work.bottom - work.top);
+            let size = (
+                theme::px(1180, dpi)
+                    .min((available.0 - theme::px(24, dpi)).max(theme::px(860, dpi))),
+                theme::px(800, dpi)
+                    .min((available.1 - theme::px(54, dpi)).max(theme::px(660, dpi))),
+            );
             nwg::Window::builder()
-                .size((theme::px(980, dpi), theme::px(720, dpi)))
-                .position((theme::px(80, dpi), theme::px(60, dpi)))
+                .size(size)
+                .position((
+                    work.left + (available.0 - size.0).max(0) / 2,
+                    work.top + (available.1 - size.1 - theme::px(40, dpi)).max(0) / 2,
+                ))
                 .title(if smoke { "OpenDS · UI test" } else { "OpenDS" })
                 .flags(
                     nwg::WindowFlags::WINDOW
@@ -285,6 +361,8 @@ impl App {
             button!(save, crate::tr!(gui_save_settings));
             button!(refresh, crate::tr!(gui_refresh_devices));
             button!(audio_test, crate::tr!(gui_microphone_test));
+            button!(native_haptics_test, crate::tr!(gui_native_haptics_test));
+            button!(classic_rumble_test, crate::tr!(gui_classic_rumble_test));
             button!(restore, crate::tr!(gui_restore_controller_visibility));
             button!(minimize_to_tray, crate::tr!(gui_minimize_to_tray));
             button!(quit, crate::tr!(gui_exit_opends));
@@ -340,6 +418,19 @@ impl App {
                     .build(textbox)?;
             }
             cb!(
+                enable_bluetooth,
+                crate::tr!(gui_enable_bluetooth),
+                cfg.enable_bluetooth
+            );
+            cb!(
+                disable_bluetooth,
+                crate::tr!(gui_disable_bluetooth),
+                cfg.disable_bluetooth
+            );
+            cb!(check_updates, crate::tr!(check_updates), cfg.check_updates);
+            button!(update_available, crate::tr!(update_available));
+            input!(battery_threshold, &cfg.battery_threshold.to_string());
+            cb!(
                 auto_start,
                 crate::tr!(gui_start_bridging_when_opends_opens),
                 cfg.auto_start
@@ -347,7 +438,7 @@ impl App {
             cb!(
                 start_on_login,
                 crate::tr!(gui_run_in_the_tray_at_windows_sign),
-                crate::startup::enabled().unwrap_or(false)
+                a.saved_login.get()
             );
             cb!(
                 reconnect,
@@ -414,8 +505,63 @@ impl App {
                 .build(&mut ui.route)?;
             input!(port, &cfg.port.to_string());
             input!(buffer, &cfg.buffer.to_string());
-            input!(speaker, &cfg.speaker_volume.to_string());
-            input!(haptic_gain, &cfg.haptics_gain.to_string());
+            input!(speaker, &cfg.speaker_volume_percent.to_string());
+            cb!(
+                speaker_override,
+                crate::tr!(gui_override_game_speaker_volume),
+                cfg.override_game_speaker_volume
+            );
+            cb!(
+                headphone_override,
+                crate::tr!(gui_override_headphone_volume),
+                cfg.headphone_volume_override
+            );
+            input!(
+                headphone,
+                &cfg.headphone_override_volume
+                    .min(Config::MAX_HEADPHONE_VOLUME)
+                    .to_string()
+            );
+            input!(fallback, &cfg.headphone_fallback_volume.to_string());
+            cb!(
+                multimedia_priority,
+                crate::tr!(gui_multimedia_priority),
+                cfg.multimedia_priority
+            );
+            ui.headphone.set_enabled(cfg.headphone_volume_override);
+            nwg::ComboBox::builder()
+                .flags(unsafe {
+                    nwg::ComboBoxFlags::from_bits_unchecked(
+                        WS_VISIBLE | WS_TABSTOP | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+                    )
+                })
+                .parent(window)
+                .collection(
+                    (10..=20)
+                        .map(|gain| {
+                            if gain == 10 {
+                                crate::tr!(gui_haptics_original_strength).into()
+                            } else {
+                                format!("{}%", gain * 10)
+                            }
+                        })
+                        .collect(),
+                )
+                .selected_index(Some(usize::from(cfg.haptics_gain - 10)))
+                .build(&mut ui.haptic_gain)?;
+            #[cfg(feature = "paired-feedback-experiment")]
+            {
+                input!(
+                    paired_device_buffer_input,
+                    &cfg.paired_device_buffer.to_string()
+                );
+                nwg::TrackBar::builder()
+                    .parent(window)
+                    .range(Some(16..128))
+                    .pos(Some(usize::from(cfg.paired_device_buffer)))
+                    .background_color(None)
+                    .build(&mut ui.paired_device_buffer)?;
+            }
             let mut mic_buffers = vec![
                 16u16,
                 24,
@@ -586,6 +732,7 @@ impl App {
         a.apply_devices(Vec::new());
         a.refresh();
         a.refresh_languages();
+        a.restart_update_check();
         a.layout();
         if let Some(e) = error {
             a.controller.borrow().state.error(e);
@@ -615,6 +762,11 @@ impl App {
             &self.dependencies.handle,
             &self.install_status.handle,
             &self.logs.handle,
+            &self.check_updates.handle,
+            &self.update_available.handle,
+            &self.enable_bluetooth.handle,
+            &self.disable_bluetooth.handle,
+            &self.battery_threshold.handle,
             &self.auto_start.handle,
             &self.start_on_login.handle,
             &self.reconnect.handle,
@@ -623,11 +775,22 @@ impl App {
             &self.haptics.handle,
             &self.microphone.handle,
             &self.audio_test.handle,
+            &self.native_haptics_test.handle,
+            &self.classic_rumble_test.handle,
             &self.route.handle,
             &self.device.handle,
             &self.buffer.handle,
             &self.port.handle,
             &self.speaker.handle,
+            &self.speaker_override.handle,
+            &self.headphone.handle,
+            &self.fallback.handle,
+            &self.multimedia_priority.handle,
+            #[cfg(feature = "paired-feedback-experiment")]
+            &self.paired_device_buffer.handle,
+            #[cfg(feature = "paired-feedback-experiment")]
+            &self.paired_device_buffer_input.handle,
+            &self.headphone_override.handle,
             &self.haptic_gain.handle,
             &self.mic_gain.handle,
             &self.mic_buffer.handle,
@@ -699,7 +862,22 @@ impl App {
     fn refresh_battery(&self, force: bool) {
         let hub = self.controller.borrow().state.monitor.clone();
         let mut display = self.battery.get();
-        display.update(hub.battery.snapshot(), hub.battery.now(), force);
+        let snapshot = hub.battery.snapshot();
+        let now = hub.battery.now();
+        display.update(snapshot, now, force);
+        let view = snapshot.view(now);
+        let threshold = self.config.borrow().battery_threshold;
+        let mut alert = self.battery_alert.get();
+        let notify = alert.update(snapshot.session, view, threshold);
+        self.battery_alert.set(alert);
+        if notify && !self.smoke {
+            self.tray.show(
+                &view.tooltip(),
+                Some(tray_title(crate::tr!(gui_battery_low))),
+                None,
+                None,
+            );
+        }
         self.battery.set(display);
         if self.battery_observed.replace(display.view) != display.view && self.page.get() == 0 {
             let (w, _) = self.dimensions();
@@ -731,6 +909,145 @@ impl App {
                 .as_ref()
                 .is_some_and(|view| view.visible())
     }
+    // Painting and native child placement share the same logical coordinates.
+    fn settings_layout(
+        &self,
+        x: i32,
+        width: i32,
+        height: i32,
+        mut control: impl FnMut(&nwg::ControlHandle, i32, i32, i32, i32),
+        mut card: impl FnMut(i32, i32, i32, i32, &str),
+        mut label: impl FnMut(i32, i32, i32, &str),
+    ) {
+        let y = |row: i32| 100 + (row - 100) * (height - 172).clamp(475, 660) / 488;
+        let mut group =
+            |left, top, w, bottom, title| card(left, y(top), w, y(bottom) - y(top), title);
+        let mut put = |h: &nwg::ControlHandle, left, top, w, ht| control(h, left, y(top), w, ht);
+        let mut caption = |left, top, w, title: &str| label(left, y(top), w, title);
+        if self.page.get() == 5 {
+            let inner = width - 32;
+            let left = x + 16;
+            let field = left + inner / 3;
+            let fw = inner - inner / 3;
+            let half = (inner - 12) / 2;
+            group(x, 100, width, 259, crate::tr!(settings_language_appearance));
+            caption(left, 145, inner / 3, crate::tr!(language_label));
+            put(&self.language.handle, field, 145, fw, 220);
+            put(&self.import_language.handle, field, 176, (fw - 8) / 2, 28);
+            put(
+                &self.language_folder.handle,
+                field + (fw + 8) / 2,
+                176,
+                (fw - 8) / 2,
+                28,
+            );
+            caption(left, 211, inner / 3, crate::tr!(appearance_label));
+            put(&self.theme_choice.handle, field, 211, fw, 150);
+            put(&self.language_notice.handle, left, 237, inner, 20);
+            group(x, 275, width, 493, crate::tr!(settings_startup_tray));
+            put(&self.auto_start.handle, left, 318, inner, 26);
+            put(&self.start_on_login.handle, left, 347, inner, 26);
+            caption(left, 377, inner / 3, crate::tr!(gui_on_close));
+            put(&self.close_action.handle, field, 377, fw, 150);
+            put(&self.enable_bluetooth.handle, left, 408, inner, 26);
+            put(&self.disable_bluetooth.handle, left, 437, inner, 26);
+            put(&self.desktop_shortcut.handle, left, 468, half, 30);
+            put(&self.menu_shortcut.handle, left + half + 12, 468, half, 30);
+            group(x, 509, width, 588, crate::tr!(settings_notifications));
+            put(
+                &self.check_updates.handle,
+                left + inner * 2 / 3,
+                552,
+                inner / 3,
+                26,
+            );
+            caption(
+                left,
+                553,
+                inner * 2 / 3 - 88,
+                crate::tr!(gui_battery_threshold),
+            );
+            put(
+                &self.battery_threshold.handle,
+                left + inner * 2 / 3 - 80,
+                552,
+                64,
+                26,
+            );
+            return;
+        }
+        let lw = (width - 16) * 46 / 100;
+        let right = x + lw + 16;
+        let rw = width - lw - 16;
+        let l = x + 16;
+        let r = right + 16;
+        let li = lw - 32;
+        let ri = rw - 32;
+        group(x, 100, lw, 314, crate::tr!(settings_device_connection));
+        caption(l, 142, li, crate::tr!(gui_physical_controller));
+        put(&self.device.handle, l, 165, li, 240);
+        put(&self.reconnect.handle, l, 194, li, 26);
+        put(&self.hide.handle, l, 222, li, 26);
+        put(&self.multimedia_priority.handle, l, 250, li, 26);
+        caption(l, 281, li - 64, crate::tr!(gui_local_service_port));
+        put(&self.port.handle, l + li - 64, 279, 64, 26);
+        group(x, 330, lw, 494, crate::tr!(settings_haptic_buffer));
+        put(&self.haptics.handle, l, 370, li, 25);
+        caption(l, 398, li / 2, crate::tr!(gui_haptics_strength));
+        put(&self.haptic_gain.handle, l + li / 2, 398, li - li / 2, 240);
+        #[cfg(feature = "paired-feedback-experiment")]
+        {
+            caption(l, 424, li - 54, crate::tr!(gui_paired_device_buffer));
+            put(
+                &self.paired_device_buffer_input.handle,
+                l + li - 48,
+                422,
+                48,
+                22,
+            );
+            put(&self.paired_device_buffer.handle, l, 446, li, 18);
+        }
+        caption(
+            l,
+            468,
+            li - 52,
+            crate::tr!(gui_speaker_haptics_buffer_blocks),
+        );
+        put(&self.buffer.handle, l + li - 48, 466, 48, 24);
+        group(right, 100, rw, 513, crate::tr!(settings_audio_microphone));
+        put(&self.audio.handle, r, 143, ri, 26);
+        put(&self.microphone.handle, r, 175, ri - 102, 26);
+        put(&self.audio_test.handle, r + ri - 100, 174, 100, 28);
+        caption(r, 209, ri, crate::tr!(settings_microphone_gain));
+        put(&self.mic_gain.handle, r, 232, ri - 66, 22);
+        caption(
+            r + ri - 58,
+            232,
+            58,
+            &format!("+{} dB", self.mic_gain.pos()),
+        );
+        caption(r, 262, ri, crate::tr!(gui_audio_output));
+        put(&self.route.handle, r, 285, ri, 160);
+        put(&self.headphone_override.handle, r, 322, ri - 55, 28);
+        put(&self.headphone.handle, r + ri - 50, 322, 50, 26);
+        caption(r, 359, ri - 55, crate::tr!(gui_headphone_fallback));
+        put(&self.fallback.handle, r + ri - 50, 358, 50, 26);
+        caption(r, 396, ri - 55, crate::tr!(gui_speaker_volume_percent));
+        put(&self.speaker.handle, r + ri - 50, 395, 50, 26);
+        put(&self.speaker_override.handle, r, 421, ri, 26);
+        caption(r, 452, ri, crate::tr!(gui_microphone_safety_buffer_ms));
+        put(&self.mic_buffer.handle, r, 475, ri, 220);
+        group(x, 521, width, 588, crate::tr!(settings_feedback_tests));
+        let half = (width - 44) / 2;
+        put(&self.native_haptics_test.handle, l, 552, half, 28);
+        put(
+            &self.classic_rumble_test.handle,
+            l + half + 12,
+            552,
+            half,
+            28,
+        );
+    }
     fn layout(&self) {
         self.refresh_battery(true);
         let (w, h) = self.dimensions();
@@ -738,6 +1055,10 @@ impl App {
         let x = 228;
         let cw = w - x - 32;
         let page = self.page.get();
+        #[cfg(feature = "paired-feedback-experiment")]
+        if page != 2 {
+            self.commit_paired_device_buffer_input();
+        }
         if let Some(v) = self.monitor_view.borrow_mut().as_mut() {
             v.place(
                 theme::px(x, dpi),
@@ -755,6 +1076,9 @@ impl App {
             put(&b.handle, 16, 156 + i as i32 * 54, 176, 42);
         }
         put(&self.minimize_to_tray.handle, 16, h - 102, 176, 36);
+        if self.latest.get().is_some() {
+            put(&self.update_available.handle, 82, h - 161, 108, 24);
+        }
         put(&self.quit.handle, 16, h - 58, 176, 36);
         match page {
             0 => {
@@ -808,35 +1132,12 @@ impl App {
                 );
             }
             1 => {}
-            2 => {
-                put(&self.device.handle, x + 24, 158, cw - 48, 240);
-                put(&self.audio.handle, x + 24, 221, cw / 2 - 32, 28);
-                put(&self.haptics.handle, x + cw / 2, 221, cw / 2 - 24, 28);
-                put(&self.microphone.handle, x + 24, 258, cw / 2 - 32, 28);
-                put(&self.audio_test.handle, x + cw / 2, 258, 156, 30);
-                put(&self.route.handle, x + 24, 324, cw - 48, 180);
-                put(&self.speaker.handle, x + 24, 396, cw / 3 - 40, 34);
-                put(
-                    &self.haptic_gain.handle,
-                    x + cw / 3 + 8,
-                    396,
-                    cw / 3 - 32,
-                    34,
-                );
-                put(&self.mic_gain.handle, x + 2 * cw / 3, 396, cw / 3 - 24, 34);
-                put(&self.port.handle, x + 24, 464, cw / 3 - 40, 34);
-                put(&self.buffer.handle, x + cw / 3 + 8, 464, cw / 3 - 32, 34);
-                put(
-                    &self.mic_buffer.handle,
-                    x + 2 * cw / 3,
-                    464,
-                    cw / 3 - 24,
-                    220,
-                );
-                put(&self.reconnect.handle, x + 24, 511, cw - 48, 28);
-                put(&self.hide.handle, x + 24, 552, cw - 48, 28);
-                put(&self.refresh.handle, x, h - 62, 136, 38);
-                put(&self.save.handle, w - 176, h - 62, 144, 38);
+            2 | 5 => {
+                self.settings_layout(x, cw, h, &mut put, |_, _, _, _, _| {}, |_, _, _, _| {});
+                if page == 2 {
+                    put(&self.refresh.handle, x, h - 54, 136, 36);
+                }
+                put(&self.save.handle, w - 176, h - 54, 144, 36);
             }
             3 => {
                 put(&self.active.handle, x + 24, 176, cw - 48, 28);
@@ -876,20 +1177,7 @@ impl App {
                 put(&self.install_status.handle, x + 24, 439, cw - 48, 54);
                 put(&self.logs.handle, x + 24, 554, cw - 48, (h - 602).max(52));
             }
-            _ => {
-                put(&self.language.handle, x + 24, 164, cw - 48, 240);
-                let half = (cw - 64) / 2;
-                put(&self.import_language.handle, x + 24, 208, half, 32);
-                put(&self.language_folder.handle, x + 40 + half, 208, half, 32);
-                put(&self.language_notice.handle, x + 24, 250, cw - 48, 28);
-                put(&self.theme_choice.handle, x + 24, 312, 280, 240);
-                put(&self.auto_start.handle, x + 24, 352, cw - 48, 28);
-                put(&self.start_on_login.handle, x + 24, 386, cw - 48, 28);
-                put(&self.close_action.handle, x + 24, 454, 280, 220);
-                put(&self.desktop_shortcut.handle, x + 24, 502, half, 30);
-                put(&self.menu_shortcut.handle, x + 40 + half, 502, half, 30);
-                put(&self.save.handle, w - 176, h - 62, 144, 38);
-            }
+            _ => {}
         }
         let all: Vec<_> = self
             .all()
@@ -898,6 +1186,9 @@ impl App {
             .map(theme::hwnd)
             .collect();
         self.placement.borrow_mut().apply(&all, &wanted, dpi);
+        if matches!(page, 2 | 5) {
+            self.refresh_save_button();
+        }
         unsafe {
             if let Some(tip) = self.battery_tip.borrow_mut().as_mut() {
                 let rect = if page == 0 {
@@ -1093,49 +1384,40 @@ impl App {
                 }
             }
             1 => {}
-            2 => {
-                card(x, 112, cw, 490);
-                for (left, y, width, s) in [
-                    (x + 24, 130, cw - 48, crate::tr!(gui_physical_controller)),
-                    (x + 24, 296, cw - 48, crate::tr!(gui_audio_output)),
-                    (
-                        x + 24,
-                        364,
-                        cw / 3 - 40,
-                        crate::tr!(gui_speaker_volume_0_255),
-                    ),
-                    (
-                        x + cw / 3 + 8,
-                        364,
-                        cw / 3 - 32,
-                        crate::tr!(gui_haptics_gain_10_20),
-                    ),
-                    (
-                        x + 2 * cw / 3,
-                        364,
-                        cw / 3 - 24,
-                        &crate::tr!(
-                            gui_microphone_db_0_50,
-                            gain = crate::i18n_arg!(self.mic_gain.pos())
-                        ),
-                    ),
-                    (x + 24, 432, cw / 3 - 40, crate::tr!(gui_local_service_port)),
-                    (
-                        x + cw / 3 + 8,
-                        432,
-                        cw / 3 - 32,
-                        crate::tr!(gui_speaker_haptics_buffer_blocks),
-                    ),
-                    (
-                        x + 2 * cw / 3,
-                        432,
-                        cw / 3 - 24,
-                        crate::tr!(gui_microphone_safety_buffer_ms),
-                    ),
-                ] {
-                    text(left, y, width, 24, s, &f.small, theme::palette().muted);
-                }
-            }
+            2 | 5 => self.settings_layout(
+                x,
+                cw,
+                h,
+                |_, _, _, _, _| {},
+                |left, top, width, height, title| {
+                    card(left, top, width, height);
+                    text(
+                        left + 16,
+                        top + 8,
+                        width - 32,
+                        24,
+                        title,
+                        &f.strong,
+                        theme::palette().text,
+                    );
+                    theme::fill(
+                        dc,
+                        &rect(left + 16, top + 36, width - 32, 1),
+                        theme::palette().line,
+                    );
+                },
+                |left, top, width, label| {
+                    text(
+                        left,
+                        top,
+                        width,
+                        24,
+                        label,
+                        &f.small,
+                        theme::palette().muted,
+                    )
+                },
+            ),
             3 => {
                 card(x, 112, cw, 448);
                 text(
@@ -1179,36 +1461,7 @@ impl App {
                     theme::palette().text,
                 );
             }
-            _ => {
-                card(x, 112, cw, 424);
-                text(
-                    x + 24,
-                    130,
-                    cw - 48,
-                    24,
-                    crate::tr!(language_label),
-                    &f.strong,
-                    theme::palette().text,
-                );
-                text(
-                    x + 24,
-                    426,
-                    cw - 48,
-                    24,
-                    crate::tr!(gui_on_close),
-                    &f.strong,
-                    theme::palette().text,
-                );
-                text(
-                    x + 24,
-                    284,
-                    cw - 48,
-                    24,
-                    crate::tr!(appearance_label),
-                    &f.strong,
-                    theme::palette().text,
-                );
-            }
+            _ => {}
         }
         EndPaint(hwnd, &ps);
     }
@@ -1250,6 +1503,14 @@ impl App {
                 WM_PAINT => {
                     self.paint(hwnd);
                     Some(0)
+                }
+                #[cfg(feature = "paired-feedback-experiment")]
+                WM_COMMAND
+                    if ((w >> 16) & 0xFFFF) as u16 == EN_KILLFOCUS
+                        && l as HWND == theme::hwnd(&self.paired_device_buffer_input.handle) =>
+                {
+                    self.commit_paired_device_buffer_input();
+                    None
                 }
                 WM_ERASEBKGND => Some(1),
                 WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
@@ -1485,8 +1746,74 @@ impl App {
         );
         Ok(())
     }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn set_paired_device_buffer_slider(&self, depth: u8) {
+        self.syncing_paired_buffer.set(true);
+        self.paired_device_buffer.set_pos(usize::from(depth));
+        self.syncing_paired_buffer.set(false);
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn set_paired_device_buffer_input(&self, depth: u8) {
+        self.syncing_paired_buffer.set(true);
+        self.paired_device_buffer_input.set_text(&depth.to_string());
+        self.syncing_paired_buffer.set(false);
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn commit_paired_device_buffer_input(&self) {
+        if self.syncing_paired_buffer.get() {
+            return;
+        }
+        let raw = self.paired_device_buffer_input.text();
+        let trimmed = raw.trim();
+        let active = self.config.borrow().paired_device_buffer;
+        if let Ok(parsed) = trimmed.parse::<u32>() {
+            let clamped = parsed.clamp(16, 128) as u8;
+            self.apply_paired_device_buffer(clamped, true, true, true);
+        } else if trimmed != active.to_string() {
+            self.set_paired_device_buffer_input(active);
+            self.set_paired_device_buffer_slider(active);
+        }
+    }
+    #[cfg(feature = "paired-feedback-experiment")]
+    fn apply_paired_device_buffer(
+        &self,
+        depth: u8,
+        persist: bool,
+        update_slider: bool,
+        update_input: bool,
+    ) {
+        let depth = depth.clamp(16, 128);
+        let state = self.controller.borrow().state.clone();
+        state.paired_device_buffer.store(depth, Ordering::Relaxed);
+        if update_slider {
+            self.set_paired_device_buffer_slider(depth);
+        }
+        if update_input {
+            self.set_paired_device_buffer_input(depth);
+        }
+        if !persist {
+            return;
+        }
+        let previous = self.config.borrow().paired_device_buffer;
+        if depth != previous {
+            let saved = Config::load(&self.path).and_then(|mut config| {
+                config.paired_device_buffer = depth;
+                config.save(&self.path)
+            });
+            if let Err(error) = saved {
+                self.set_paired_device_buffer_slider(previous);
+                self.set_paired_device_buffer_input(previous);
+                state
+                    .paired_device_buffer
+                    .store(previous, Ordering::Relaxed);
+                self.error(error);
+            } else {
+                self.config.borrow_mut().paired_device_buffer = depth;
+            }
+        }
+    }
     fn read_config(&self) -> Result<Config, String> {
-        let mut c = self.config.borrow().clone();
+        let mut c = self.read_form()?;
         // The command editor saves independently from the general settings form.
         let monitor = self.controller.borrow().state.monitor.clone();
         c.commands = monitor
@@ -1496,6 +1823,19 @@ impl App {
             .map_err(|_| crate::tr!(monitor_monitor_cache_unavailable))?
             .settings
             .clone();
+        Ok(c)
+    }
+    fn refresh_save_button(&self) {
+        let changed = checked(&self.start_on_login) != self.saved_login.get()
+            || self
+                .read_form()
+                .map_or(true, |form| form != *self.config.borrow());
+        if self.save.enabled() != changed {
+            self.save.set_enabled(changed);
+        }
+    }
+    fn read_form(&self) -> Result<Config, String> {
+        let mut c = self.config.borrow().clone();
         c.port = self
             .port
             .text()
@@ -1506,19 +1846,54 @@ impl App {
             .text()
             .parse()
             .map_err(|_| crate::tr!(gui_buffer_must_be_1_128_blocks))?;
-        c.speaker_volume = self
+        c.speaker_volume_percent = self
             .speaker
             .text()
-            .parse()
-            .map_err(|_| crate::tr!(gui_speaker_volume_must_be_0_255))?;
-        c.haptics_gain = self
-            .haptic_gain
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|volume| *volume <= Config::MAX_SPEAKER_VOLUME_PERCENT)
+            .ok_or(crate::tr!(gui_speaker_volume_must_be_0_200))?;
+        let fallback = self
+            .fallback
             .text()
-            .parse()
-            .map_err(|_| crate::tr!(gui_haptics_gain_must_be_10_20))?;
-        if c.port == 0 || !(1..=128).contains(&c.buffer) || !(10..=20).contains(&c.haptics_gain) {
-            return Err(crate::tr!(gui_port_buffer_or_haptics_gain_is_out).into());
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| crate::tr!(gui_headphone_volume_must_be_0_127))?;
+        if fallback > Config::MAX_HEADPHONE_VOLUME && fallback != c.headphone_fallback_volume {
+            return Err(crate::tr!(gui_headphone_volume_must_be_0_127).into());
         }
+        c.headphone_fallback_volume = fallback;
+        c.multimedia_priority = checked(&self.multimedia_priority);
+        c.headphone_volume_override = checked(&self.headphone_override);
+        if c.headphone_volume_override {
+            c.headphone_override_volume = self
+                .headphone
+                .text()
+                .parse::<u8>()
+                .ok()
+                .filter(|&volume| volume <= Config::MAX_HEADPHONE_VOLUME)
+                .ok_or(crate::tr!(gui_headphone_volume_must_be_0_127))?;
+        }
+        if let Some(index @ 0..=10) = self.haptic_gain.selection() {
+            c.haptics_gain = 10 + index as u8;
+        }
+        if c.port == 0 {
+            return Err(crate::tr!(gui_port_must_be_1_65535).into());
+        }
+        if !(1..=128).contains(&c.buffer) {
+            return Err(crate::tr!(gui_buffer_must_be_1_128_blocks).into());
+        }
+        c.enable_bluetooth = checked(&self.enable_bluetooth);
+        c.disable_bluetooth = checked(&self.disable_bluetooth);
+        c.battery_threshold = self
+            .battery_threshold
+            .text()
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|v| *v <= 100)
+            .ok_or(crate::tr!(gui_battery_threshold_error))?;
         c.auto_start = checked(&self.auto_start);
         c.reconnect = checked(&self.reconnect);
         c.hide_device = checked(&self.hide);
@@ -1528,6 +1903,7 @@ impl App {
         c.microphone_gain_db = self.mic_gain.pos().min(50) as u8;
         c.microphone_buffer_ms = selected_mic_buffer(&self.mic_buffer, &self.mic_buffers);
         c.audio_route = self.route.selection().unwrap_or(0) as u8;
+        c.override_game_speaker_volume = checked(&self.speaker_override);
         c.device_path = self
             .device
             .selection()
@@ -1670,6 +2046,8 @@ impl App {
             .map_err(|e| e.to_string())
     }
     fn save_settings(&self) -> Result<Config, String> {
+        #[cfg(feature = "paired-feedback-experiment")]
+        self.commit_paired_device_buffer_input();
         let mut c = self.read_config()?;
         if let Some(v) = self.monitor_view.borrow().as_ref() {
             (c.monitor_sample_hz, c.monitor_fps, c.monitor_seconds) = v.preferences();
@@ -1679,7 +2057,9 @@ impl App {
         if crate::startup::enabled()? != startup {
             crate::startup::set_enabled(startup)?;
         }
+        self.saved_login.set(startup);
         *self.config.borrow_mut() = c.clone();
+        self.refresh_save_button();
         Ok(c)
     }
     fn start_bridge(&self) {
@@ -1891,12 +2271,31 @@ impl App {
             self.refresh();
         }
     }
+    fn restart_update_check(&self) {
+        self.latest.set(None);
+        *self.releases.borrow_mut() =
+            (self.config.borrow().check_updates && !self.smoke).then(crate::updates::start);
+    }
+
+    fn poll_updates(&self) {
+        let mut latest = self.latest.get();
+        if let Some(rx) = self.releases.borrow().as_ref() {
+            for version in rx.try_iter() {
+                latest = latest.max(Some(version));
+            }
+        }
+        if self.latest.replace(latest) != latest {
+            self.layout();
+        }
+    }
+
     fn update(&self) {
         if self.smoke {
             if let Some(raw) = self.battery_preview.get() {
                 self.controller.borrow().state.monitor.battery.observe(raw);
             }
         }
+        self.poll_updates();
         self.refresh_battery(false);
         self.poll_diagnostics();
         if let Some(v) = self.monitor_view.borrow_mut().as_mut() {
@@ -1905,12 +2304,18 @@ impl App {
         self.poll_installation();
         let mut c = self.controller.borrow_mut();
         c.poll();
+        let mut control = self.control.borrow_mut();
+        if control.as_mut().is_some_and(|server| server.poll(&mut c)) {
+            self.exiting.set(true);
+        }
+        let control_pending = control.as_ref().is_some_and(|server| server.has_request());
+        drop(control);
         let s = c.state.clone();
         let idle = c.is_idle();
         drop(c);
         let running = s.running.load(Ordering::Acquire);
         let stopping = s.stop.load(Ordering::Acquire) && running;
-        if self.exiting.get() {
+        if self.exiting.get() || control_pending {
             unsafe {
                 SetTimer(theme::hwnd(&self.window.handle), 0x4f44, 500, None);
             }
@@ -1923,9 +2328,12 @@ impl App {
             self.layout();
         }
         self.start_menu
-            .set_enabled(!preview && !running && !installing);
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.stop_menu.set_enabled(running && !stopping);
-        if self.exiting.get() && idle {
+        let (native_test, classic_test) = s.feedback_test_options();
+        self.native_haptics_test.set_enabled(native_test);
+        self.classic_rumble_test.set_enabled(classic_test);
+        if self.exiting.get() && idle && !control_pending {
             nwg::stop_thread_dispatch();
         }
         let phase = if preview {
@@ -1982,9 +2390,10 @@ impl App {
                 label.set_text(&value);
             }
         }
-        self.start.set_enabled(!preview && !running && !installing);
+        self.start
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.start_menu
-            .set_enabled(!preview && !running && !installing);
+            .set_enabled(!preview && !running && !installing && !control_pending);
         self.stop.set_enabled(running && !stopping);
         self.stop_menu.set_enabled(running && !stopping);
         self.restore.set_enabled(!running);
@@ -2016,30 +2425,39 @@ impl App {
                 ));
             }
         }
-        let logs = if issue_visible {
-            format!(
-                "{}\r\n\r\n{}",
-                issue.as_ref().unwrap().detail().replace('\n', "\r\n"),
-                s.logs()
-            )
-        } else {
-            s.logs()
-        };
-        if *self.last_logs.borrow() != logs {
-            self.logs.set_text(&logs);
-            if issue_visible {
-                self.logs.scroll(-self.logs.linecount());
-            } else {
-                self.logs.scroll_lastline();
+        if matches!(self.page.get(), 0 | 4) && self.window.visible() {
+            let revision = s.log_revision.load(Ordering::Acquire);
+            let visible_issue = issue.filter(|_| issue_visible);
+            if self.displayed_log_revision.replace(Some(revision)) != Some(revision)
+                || *self.displayed_issue.borrow() != visible_issue
+            {
+                let logs = if let Some(issue) = &visible_issue {
+                    format!(
+                        "{}\r\n\r\n{}",
+                        issue.detail().replace('\n', "\r\n"),
+                        s.logs()
+                    )
+                } else {
+                    s.logs()
+                };
+                if *self.last_logs.borrow() != logs {
+                    self.logs.set_text(&logs);
+                    if issue_visible {
+                        self.logs.scroll(-self.logs.linecount());
+                    } else {
+                        self.logs.scroll_lastline();
+                    }
+                    *self.last_logs.borrow_mut() = logs;
+                }
+                *self.displayed_issue.borrow_mut() = visible_issue;
+                if self.last_logs.borrow().is_empty() && self.logs.text().is_empty() {
+                    self.logs.set_text(crate::tr!(
+                        gui_ready_start_bridging_to_see_connection_feedback
+                    ));
+                }
             }
-            *self.last_logs.borrow_mut() = logs;
         }
-        if self.last_logs.borrow().is_empty() && self.logs.text().is_empty() {
-            self.logs.set_text(crate::tr!(
-                gui_ready_start_bridging_to_see_connection_feedback
-            ));
-        }
-        if self.exiting.get() && idle {
+        if self.exiting.get() && idle && !control_pending {
             nwg::stop_thread_dispatch();
         }
     }
@@ -2149,6 +2567,30 @@ impl App {
     }
     fn event(&self, event: nwg::Event, data: nwg::EventData, handle: nwg::ControlHandle) {
         use nwg::Event as E;
+        if event == E::OnButtonClick && handle == self.check_updates {
+            let enabled = checked(&self.check_updates);
+            if let Err(e) = Config::load(&self.path).and_then(|mut c| {
+                c.check_updates = enabled;
+                c.save(&self.path)
+            }) {
+                self.check_updates
+                    .set_check_state(check(self.config.borrow().check_updates));
+                self.error(e);
+            } else {
+                self.config.borrow_mut().check_updates = enabled;
+                self.restart_update_check();
+                self.layout();
+            }
+            return;
+        }
+        if event == E::OnButtonClick && handle == self.update_available {
+            if let Some(version) = self.latest.get() {
+                if let Err(e) = crate::updates::show(theme::hwnd(&self.window.handle), version) {
+                    self.error(e);
+                }
+            }
+            return;
+        }
         if event == E::OnComboxBoxSelection && handle == self.theme_choice {
             if let Err(e) = self.select_theme() {
                 self.error(e);
@@ -2169,6 +2611,30 @@ impl App {
             };
             if let Err(error) = self.set_close_action(action) {
                 self.error(error);
+            }
+            return;
+        }
+        #[cfg(feature = "paired-feedback-experiment")]
+        if matches!(event, E::OnHorizontalScroll | E::TrackBarUpdated)
+            && handle == self.paired_device_buffer
+        {
+            if self.syncing_paired_buffer.get() {
+                return;
+            }
+            let depth = self.paired_device_buffer.pos().clamp(16, 128) as u8;
+            let dragging = unsafe { event == E::OnHorizontalScroll && GetKeyState(VK_LBUTTON) < 0 };
+            self.apply_paired_device_buffer(depth, !dragging, false, true);
+            return;
+        }
+        #[cfg(feature = "paired-feedback-experiment")]
+        if event == E::OnTextInput
+            && handle == self.paired_device_buffer_input
+            && !self.syncing_paired_buffer.get()
+        {
+            if let Ok(depth @ 16..=128) =
+                self.paired_device_buffer_input.text().trim().parse::<u8>()
+            {
+                self.apply_paired_device_buffer(depth, true, true, false);
             }
             return;
         }
@@ -2240,6 +2706,43 @@ impl App {
                     .store(db as u32, Ordering::Relaxed);
             }
             return;
+        }
+        if matches!(self.page.get(), 2 | 5)
+            && (event == E::OnTextInput
+                && [
+                    &self.port.handle,
+                    &self.buffer.handle,
+                    &self.speaker.handle,
+                    &self.headphone.handle,
+                    &self.fallback.handle,
+                    &self.battery_threshold.handle,
+                ]
+                .contains(&&handle)
+                || event == E::OnComboxBoxSelection
+                    && [
+                        &self.device.handle,
+                        &self.route.handle,
+                        &self.haptic_gain.handle,
+                    ]
+                    .contains(&&handle)
+                || event == E::OnButtonClick
+                    && [
+                        &self.reconnect.handle,
+                        &self.hide.handle,
+                        &self.multimedia_priority.handle,
+                        &self.audio.handle,
+                        &self.microphone.handle,
+                        &self.haptics.handle,
+                        &self.speaker_override.handle,
+                        &self.headphone_override.handle,
+                        &self.auto_start.handle,
+                        &self.start_on_login.handle,
+                        &self.enable_bluetooth.handle,
+                        &self.disable_bluetooth.handle,
+                    ]
+                    .contains(&&handle))
+        {
+            self.refresh_save_button();
         }
         if event == E::OnTooltipText {
             let state = self.controller.borrow().state.clone();
@@ -2343,7 +2846,15 @@ impl App {
         if event != E::OnButtonClick {
             return;
         }
+        if handle == self.headphone_override {
+            self.headphone
+                .set_enabled(checked(&self.headphone_override));
+            return;
+        }
         if let Some(i) = self.nav.iter().position(|b| handle == *b) {
+            if i == usize::from(self.page.get()) {
+                return;
+            }
             if i != 2 {
                 if let Some(d) = self.audio_test_view.borrow().as_ref() {
                     d.hide();
@@ -2433,6 +2944,14 @@ impl App {
                 }
                 Ok(())
             })()
+        } else if handle == self.native_haptics_test || handle == self.classic_rumble_test {
+            let test = if handle == self.native_haptics_test {
+                crate::audio_thread::FeedbackTest::NativeHaptics
+            } else {
+                crate::audio_thread::FeedbackTest::ClassicRumble
+            };
+            self.controller.borrow().state.request_feedback_test(test);
+            Ok(())
         } else if handle == self.restore {
             crate::hidhide::recover_if_needed().map(|_| self.refresh())
         } else if handle == self.add {
@@ -2576,6 +3095,7 @@ fn run_inner(
                 error: "device disconnected (os error 1167)".into(),
                 connected_for: Some(std::time::Duration::from_millis(300)),
                 resource_busy: false,
+                hidhide_active: false,
             });
         app.update();
         if app.status.text() != crate::tr!(gui_connection_interrupted)

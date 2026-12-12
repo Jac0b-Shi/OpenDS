@@ -2,24 +2,36 @@
 
 All preferences and GNOME settings are disposable and confined to this process.
 """
+import argparse
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import runpy
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 temporary=tempfile.TemporaryDirectory(prefix='opends-3d-theme-test-')
 os.environ['OPENDS_3D_PROFILE']=str(Path(temporary.name)/'profile')
 os.environ['OPENDS_3D_STATE']=str(Path(temporary.name)/'state')
 os.environ['GSETTINGS_BACKEND']='memory'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--gtk-fallback', action='store_true',
+                    help='Exercise native GTK theme notifications without a GNOME schema')
+fallback = parser.parse_args().gtk_fallback
 sys.argv=[str(ROOT/'app.py')]
 module=runpy.run_path(str(ROOT/'app.py'),run_name='opends_theme_test')
 Gtk,GLib,Gio=module['Gtk'],module['GLib'],module['Gio']
 from gi.repository import Gdk
 application=Gtk.Application(application_id='io.github.OpenDS.ThemeVerification',flags=Gio.ApplicationFlags.NON_UNIQUE)
 application.register(None)
+if not fallback:
+ source = Gio.SettingsSchemaSource.get_default()
+ schema = source.lookup('org.gnome.desktop.interface', True) if source else None
+ if not schema or not schema.has_key('color-scheme'):
+  raise SystemExit('GNOME theme test requires gsettings-desktop-schemas (org.gnome.desktop.interface color-scheme)')
 window=module['DevWindow'](application,str(module['BACKEND']),str(module['CONFIG']))
 output=ROOT/'test-output';output.mkdir(exist_ok=True)
 errors=[];loop=GLib.MainLoop();stage=0;started=time.monotonic()
@@ -29,6 +41,13 @@ def descendants(widget):
  yield widget
  if isinstance(widget,Gtk.Container):
   for child in widget.get_children():yield from descendants(child)
+
+
+def set_system_theme(dark):
+ if fallback:
+  window.theme.native.set_property('gtk-theme-name', 'Adwaita-dark' if dark else 'Adwaita')
+ else:
+  assert window.theme.system.set_string('color-scheme', 'prefer-dark' if dark else 'prefer-light')
 
 
 def snapshot(name,dark):
@@ -64,6 +83,7 @@ def step():
   return True
  assert not window.monitor_canvas.view.failure,window.monitor_canvas.view.failure
  if stage==0:
+  assert (window.theme.system is None) == fallback
   combo=next(widget for widget in descendants(window.stack.get_child_by_name('general')) if isinstance(widget,Gtk.ComboBoxText) and widget.get_active_id() in ('system','light','dark'))
   # Simulate a native dark widget theme, then force the opposite app theme.
   Gtk.Settings.get_default().set_property('gtk-theme-name','Adwaita-dark')
@@ -76,17 +96,17 @@ def step():
   window.monitor_canvas.color_combo.set_active_id('grey-camouflage')
   window.monitor_canvas.view.front_camera()
   window.monitor_canvas.transparent_check.set_active(True)
-  window.theme.system.set_string('color-scheme','prefer-light')
+  set_system_theme(False)
   combo.set_active_id('system');stage=3
  elif stage==3:
   snapshot('theme-system-light.png',False)
-  window.theme.system.set_string('color-scheme','prefer-dark');stage=4
+  set_system_theme(True);stage=4
  elif stage==4:
   snapshot('theme-system-dark.png',True)
   # Explicit light must remain light when the system changes behind it.
   combo.set_active_id('light')
-  window.theme.system.set_string('color-scheme','prefer-light')
-  window.theme.system.set_string('color-scheme','prefer-dark');stage=5
+  set_system_theme(False)
+  set_system_theme(True);stage=5
  elif stage==5:
   snapshot('theme-explicit-light.png',False)
   window.navigate('general');combo.set_active_id('dark');stage=6
@@ -99,7 +119,8 @@ def step():
 
 GLib.timeout_add(700,step)
 GLib.timeout_add(25000,lambda:(errors.append('Theme test timed out'),window.shutdown(),loop.quit(),False)[-1])
-loop.run()
+with patch.object(Gio.SettingsSchemaSource, 'get_default', return_value=None) if fallback else nullcontext():
+ loop.run()
 if errors:raise SystemExit('\n'.join(errors))
 assert window.service.poll()==0,window.service.returncode
 temporary.cleanup()

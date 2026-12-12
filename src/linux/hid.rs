@@ -112,22 +112,27 @@ impl HidDevice {
         }
     }
     pub fn read_result(&self, timeout_ms: u32) -> io::Result<Option<Vec<u8>>> {
+        let mut report = Vec::new();
+        Ok(self.read_into(timeout_ms, &mut report)?.map(|_| report))
+    }
+    pub fn read_into(&self, timeout_ms: u32, report: &mut Vec<u8>) -> io::Result<Option<bool>> {
         let _guard = self
             .read_lock
             .lock()
             .map_err(|_| io::Error::other("HID read lock poisoned"))?;
-        if !self.ready(libc::POLLIN, timeout_ms)? {
+        let immediate = self.ready(libc::POLLIN, 0)?;
+        if !immediate && (timeout_ms == 0 || !self.ready(libc::POLLIN, timeout_ms)?) {
             return Ok(None);
         }
-        let mut report = vec![0; 1024];
-        match (&self.file).read(&mut report) {
+        report.resize(1024, 0);
+        match (&self.file).read(report) {
             Ok(0) => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "DualSense disconnected",
             )),
             Ok(n) => {
                 report.truncate(n);
-                Ok(Some(report))
+                Ok(Some(immediate))
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),

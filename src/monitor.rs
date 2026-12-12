@@ -276,7 +276,10 @@ impl History {
         }
         let start =
             c.anchor + p.index.saturating_sub(c.first_index) * 1_000_000_000 / p.rate as u64;
-        let missing = previous.is_some_and(|(next, g, _)| next != p.index || g != p.generation);
+        // A generation bump comes from an explicit USB stream reset or reconnect
+        // (Monitor::reset), not lost samples within a continuous stream; marking
+        // it as loss would paint the entire idle pause between sessions red.
+        let missing = previous.is_some_and(|(next, g, _)| g == p.generation && next != p.index);
         c.next = p.index + frames as u64;
         c.last_arrival = p.time;
         let offset = [0, 5, 7, 4, 9][stream];
@@ -1337,6 +1340,65 @@ mod tests {
             },
         );
         assert!(h.plot(30, 4096, 2_000_000_000).iter().all(|b| b.gap == 0));
+    }
+    #[test]
+    fn stream_reset_pause_does_not_mark_false_sample_loss_or_hide_interruption() {
+        let m = observer();
+        m.bytes(&[1; 1920]);
+        let p0 = m.queues.get().unwrap().streams[0].queue.pop().unwrap();
+        // 模拟 reset 前队列里残留一批旧世代数据（推进了 s.index 但随后被 reset 丢弃）。
+        m.bytes(&[1; 1920]);
+        m.reset();
+        m.bytes(&[2; 1920]);
+        let mut p1 = None;
+        while let Some(c) = m.queues.get().unwrap().streams[0].queue.pop() {
+            if c.generation == 1 {
+                p1 = Some(c);
+                break;
+            }
+        }
+        let p1 = p1.expect("new generation chunk");
+
+        let mut h = History::new(100);
+        h.consume(
+            0,
+            Chunk {
+                time: 1_000_000_000,
+                ..p0
+            },
+        );
+        // 暂停超过 500 ms 且无虚假转发流时，状态必须如实显示中断。
+        assert_eq!(
+            wave_state(1, [true, true], &h.last, &h.nonzero, 2_000_000_000),
+            WaveState::Interrupted
+        );
+        // 19 秒后流恢复（新世代），绝不能把整段正常暂停标红为丢包。
+        h.consume(
+            0,
+            Chunk {
+                time: 20_000_000_000,
+                ..p1
+            },
+        );
+        assert!(
+            h.plot(30, 4096, 21_000_000_000).iter().all(|b| b.gap == 0),
+            "clean stream reset pause must not paint red sample-loss gaps"
+        );
+        // 同一世代内真正的样本跳号丢包仍必须标红。
+        h.consume(
+            0,
+            Chunk {
+                time: 20_025_000_000,
+                index: p1.index + 1200,
+                ..p1
+            },
+        );
+        assert!(
+            h.plot(30, 4096, 21_000_000_000)
+                .iter()
+                .any(|b| b.gap & 15 != 0),
+            "actual intra-generation sample drop must still be marked"
+        );
     }
     #[test]
     fn forwarded_clock_covers_full_bluetooth_period_without_long_term_drift() {

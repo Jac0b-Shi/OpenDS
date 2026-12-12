@@ -2,7 +2,7 @@ name: Build and test
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'dev/**']
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -43,7 +43,7 @@ jobs:
       - name: Exercise all desktop pages, themes and graphical windows
         run: G_DEBUG=fatal-criticals xvfb-run -a /usr/bin/python3 scripts/tests/linux_ui_smoke.py
       - name: Install optional 3D runtime
-        run: sudo apt-get install -y python3-numpy python3-pip libgl1-mesa-dri libegl1
+        run: sudo apt-get install -y python3-numpy python3-pip libgl1-mesa-dri libegl1 gsettings-desktop-schemas
       - name: Prepare 3D bundle from the fresh-checkout build
         run: ./dev/dualsense3d/prepare.sh
       - name: Verify 3D model and input animation
@@ -56,6 +56,7 @@ jobs:
           xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/render_smoke.py
           xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/app_smoke.py
           xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/theme_smoke.py
+          xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/theme_smoke.py --gtk-fallback
           xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/camouflage_smoke.py
           xvfb-run -a /usr/bin/python3 dev/dualsense3d/tests/test_install.py
   windows:
@@ -76,6 +77,8 @@ jobs:
         run: cargo fetch --locked
       - name: Run Rust regression tests
         run: cargo test --locked
+      - name: Load bundled Windows VIIPER DLL and resolve its runtime API
+        run: cargo test --locked viiper::tests::dll_loads -- --ignored --exact
       - name: Build release and exercise GUI startup
         shell: pwsh
         run: ./scripts/Build-Release.ps1 -SkipTests

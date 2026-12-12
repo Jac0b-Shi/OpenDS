@@ -1,6 +1,6 @@
 [package]
 name = "opends"
-version = "0.4.1"
+version = "0.4.5"
 edition = "2021"
 description = "DualSense input virtualization and forwarding for Windows and Linux"
 license = "GPL-3.0-or-later"
@@ -21,14 +21,18 @@ unic-langid = { version = "0.9", features = ["likelysubtags"] }
 
 [target.'cfg(windows)'.dependencies]
 native-windows-gui = { version = "1.0.13", default-features = false, features = ["tray-notification", "menu", "notice", "listbox", "textbox", "combobox", "trackbar", "cursor", "embed-resource", "tooltip", "file-dialog"] }
-winapi = { version = "0.3.9", features = ["winuser", "wingdi", "uxtheme", "dwmapi", "d2d1", "dwrite", "libloaderapi", "mmsystem", "mmreg", "mmeapi", "commdlg", "commctrl", "shobjidl_core", "shlobj", "knownfolders", "objbase", "combaseapi", "objidl", "wtypesbase"] }
+winapi = { version = "0.3.9", features = ["synchapi", "sysinfoapi", "winuser", "wingdi", "uxtheme", "dwmapi", "d2d1", "dwrite", "libloaderapi", "mmsystem", "mmreg", "mmeapi", "commdlg", "commctrl", "shobjidl_core", "shlobj", "knownfolders", "objbase", "combaseapi", "objidl", "wtypesbase"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 serde_json = "1.0"
 
 [features]
-default = []
+default = ["paired-feedback-experiment"]
+hid-drop-experiment = []
+idle-feedback-experiment = ["hid-drop-experiment"]
+paired-feedback-experiment = ["idle-feedback-experiment"]
+feedback-timing-trace = []
 # 把 libopus 编译进二进制，运行时不再需要 libopus-0.dll。
 # 代价：构建期需要 C 编译器与 CMake。
 bundled-opus = ["dep:opusic-sys"]

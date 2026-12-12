@@ -16,7 +16,7 @@
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const VID_SONY: u16 = 0x054C;
 pub const PID_DUALSENSE: u16 = 0x0CE6;
@@ -40,6 +40,8 @@ type FnRemoveDevice = unsafe extern "C" fn(usize) -> u8;
 type FnSetRawReport = unsafe extern "C" fn(usize, *const u8, usize) -> u8;
 type FnSetOutputCallback = unsafe extern "C" fn(usize, Option<OutputCallback>) -> u8;
 type FnSetAudioCallback = unsafe extern "C" fn(usize, Option<AudioCallback>) -> u8;
+type FnSetSpeakerTestCallback = unsafe extern "C" fn(usize, Option<SpeakerTestCallback>) -> u8;
+pub type SpeakerTestCallback = extern "C" fn(usize, u8);
 type FnSetResetCallback = unsafe extern "C" fn(usize, Option<ResetCallback>) -> u8;
 type FnSetMic = unsafe extern "C" fn(usize, *const u8, usize) -> u8;
 type FnMicBuffer = unsafe extern "C" fn(usize, u32) -> u8;
@@ -138,6 +140,7 @@ struct Api {
     create_bus: FnCreateBus,
     remove_bus: FnRemoveBus,
     create_device: FnCreateDevice,
+    create_edge_device: Option<FnCreateDevice>,
     remove_device: FnRemoveDevice,
     set_raw_report: FnSetRawReport,
     set_feature_report: Option<FnSetRawReport>,
@@ -146,6 +149,7 @@ struct Api {
     set_audio_callback: Option<FnSetAudioCallback>,
     set_haptics_callback: Option<FnSetAudioCallback>,
     set_reset_callback: Option<FnSetResetCallback>,
+    set_speaker_test_callback: Option<FnSetSpeakerTestCallback>,
     set_mic: Option<FnSetMic>,
     mic_buffer: Option<FnMicBuffer>,
     mic_stats: Option<FnMicStats>,
@@ -224,6 +228,8 @@ unsafe fn load_api() -> Option<Api> {
         create_bus: sym!("CreateUSBBus"),
         remove_bus: sym!("RemoveUSBBus"),
         create_device: sym!("CreateDualSenseDevice"),
+        create_edge_device: resolve(module, "CreateDualSenseEdgeDevice")
+            .map(|p| std::mem::transmute(p)),
         remove_device: sym!("RemoveDualSenseDevice"),
         set_raw_report: sym!("SetDualSenseRawInputReport"),
         set_feature_report: resolve(module, "SetDualSenseFeatureReport")
@@ -236,6 +242,8 @@ unsafe fn load_api() -> Option<Api> {
         set_audio_callback: resolve(module, "SetDualSenseAudioOutCallback")
             .map(|p| std::mem::transmute(p)),
         set_haptics_callback: resolve(module, "SetDualSenseRealtimeHapticsCallback")
+            .map(|p| std::mem::transmute(p)),
+        set_speaker_test_callback: resolve(module, "SetDualSenseSpeakerTestCallback")
             .map(|p| std::mem::transmute(p)),
         set_reset_callback: resolve(module, "SetDualSenseSpeakerResetCallback")
             .map(|p| std::mem::transmute(p)),
@@ -259,6 +267,10 @@ pub fn is_available() -> bool {
 
 pub fn supports_microphone() -> bool {
     api().is_some_and(|a| a.set_mic.is_some())
+}
+
+pub fn supports_edge() -> bool {
+    api().is_some_and(|a| a.create_edge_device.is_some())
 }
 
 /// 一个已启动的 USB 服务器实例。
@@ -320,6 +332,11 @@ impl Viiper {
         serial: Option<&str>,
         mac: Option<&str>,
     ) -> Option<Device> {
+        let create = if pid == PID_DUALSENSE_EDGE {
+            self.api.create_edge_device?
+        } else {
+            self.api.create_device
+        };
         let serial = serial.and_then(|s| std::ffi::CString::new(s).ok());
         let mac = mac.and_then(|s| std::ffi::CString::new(s).ok());
         let mut meta = MetaState {
@@ -333,7 +350,7 @@ impl Viiper {
         };
         let mut dev: usize = 0;
         let ok = unsafe {
-            (self.api.create_device)(
+            create(
                 self.server,
                 &mut dev,
                 self.bus,
@@ -348,7 +365,7 @@ impl Viiper {
         }
         Some(Device {
             api: self.api,
-            handle: dev,
+            handle: RwLock::new(dev),
         })
     }
 }
@@ -366,93 +383,140 @@ impl Drop for Viiper {
 /// 一个虚拟设备句柄。
 pub struct Device {
     api: &'static Api,
-    handle: usize,
+    /// 读锁保护跨线程 FFI 调用期间句柄不被移除；写锁串行化 `remove()` 并在成功后清零。
+    handle: RwLock<usize>,
 }
 
 impl Device {
     /// 必须在挂接前选用与真实标准 DualSense 一致的 USB 描述符。
     pub fn use_physical_usb_profile(&self) -> bool {
-        self.api
-            .use_physical_usb_profile
-            .is_some_and(|f| unsafe { f(self.handle) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .use_physical_usb_profile
+                .is_some_and(|f| unsafe { f(handle) != 0 })
     }
     pub fn set_feature_report(&self, report: &[u8]) -> bool {
-        self.api
-            .set_feature_report
-            .is_some_and(|f| unsafe { f(self.handle, report.as_ptr(), report.len()) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_feature_report
+                .is_some_and(|f| unsafe { f(handle, report.as_ptr(), report.len()) != 0 })
     }
-    pub fn remove(&mut self) -> bool {
-        if self.handle == 0 {
+    pub fn remove(&self) -> bool {
+        let Ok(mut guard) = self.handle.write() else {
+            return false;
+        };
+        if *guard == 0 {
             return true;
         }
-        if unsafe { (self.api.remove_device)(self.handle) } == 0 {
+        if unsafe { (self.api.remove_device)(*guard) } == 0 {
             return false;
         }
-        self.handle = 0;
+        *guard = 0;
         true
     }
     pub fn handle(&self) -> usize {
-        self.handle
+        self.handle.read().map(|g| *g).unwrap_or(0)
     }
     /// 推送一份逐字节的 64 字节 USB 输入报告（Report ID 0x01）。
     pub fn send_raw_report(&self, report: &[u8; 64]) -> bool {
-        let ok = unsafe { (self.api.set_raw_report)(self.handle, report.as_ptr(), 64) };
-        ok != 0
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0 && unsafe { (self.api.set_raw_report)(handle, report.as_ptr(), 64) != 0 }
     }
 
     /// 注册输出回调（游戏写灯光/扳机/震动时触发）。
     ///
     /// 返回 false 表示当前 DLL 未导出该符号。
     pub fn set_output_callback(&self, cb: OutputCallback) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_output_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, Some(cb)) != 0 },
+            _ => false,
         }
     }
 
     /// 注销输出回调。
     pub fn clear_output_callback(&self) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_output_callback {
-            Some(f) => unsafe { (f)(self.handle, None) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, None) != 0 },
+            _ => false,
         }
     }
 
     /// 注册扬声器 PCM 回调（游戏 → 虚拟设备）。
     pub fn set_audio_callback(&self, cb: AudioCallback) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
         match self.api.set_audio_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
+            Some(f) if handle != 0 => unsafe { (f)(handle, Some(cb)) != 0 },
+            _ => false,
         }
     }
 
-    /// 注册实时触觉 PCM 回调。
-    pub fn set_haptics_callback(&self, cb: AudioCallback) -> bool {
-        match self.api.set_haptics_callback {
-            Some(f) => unsafe { (f)(self.handle, Some(cb)) != 0 },
-            None => false,
+    pub fn set_speaker_test_callback(&self, cb: SpeakerTestCallback) {
+        if let Ok(guard) = self.handle.read() {
+            if let Some(f) = self.api.set_speaker_test_callback.filter(|_| *guard != 0) {
+                unsafe { f(*guard, Some(cb)) };
+            }
         }
     }
 
     pub fn set_reset_callback(&self, cb: ResetCallback) -> bool {
-        self.api
-            .set_reset_callback
-            .is_some_and(|f| unsafe { f(self.handle, Some(cb)) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_reset_callback
+                .is_some_and(|f| unsafe { f(handle, Some(cb)) != 0 })
     }
 
     pub fn clear_callbacks(&self) -> bool {
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        if handle == 0 {
+            return true;
+        }
         let mut ok = true;
+        if let Some(f) = self.api.set_speaker_test_callback {
+            ok &= unsafe { f(handle, None) != 0 };
+        }
         if let Some(f) = self.api.set_output_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_audio_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_haptics_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         if let Some(f) = self.api.set_reset_callback {
-            ok &= unsafe { f(self.handle, None) != 0 };
+            ok &= unsafe { f(handle, None) != 0 };
         }
         ok
     }
@@ -461,50 +525,67 @@ impl Device {
         &self,
         enabled: bool,
         audio: AudioCallback,
-        haptics: AudioCallback,
         reset: ResetCallback,
     ) -> bool {
-        let Some(a) = self.api.set_audio_callback else {
+        let Ok(guard) = self.handle.read() else {
             return false;
         };
-        let Some(h) = self.api.set_haptics_callback else {
+        let handle = *guard;
+        if handle == 0 {
+            return false;
+        }
+        let Some(a) = self.api.set_audio_callback else {
             return false;
         };
         let Some(r) = self.api.set_reset_callback else {
             return false;
         };
         unsafe {
-            a(self.handle, enabled.then_some(audio)) != 0
-                && h(self.handle, enabled.then_some(haptics)) != 0
-                && r(self.handle, enabled.then_some(reset)) != 0
+            a(handle, enabled.then_some(audio)) != 0 && r(handle, enabled.then_some(reset)) != 0
         }
     }
 
     pub fn send_microphone(&self, frame: &[u8; 192]) -> bool {
-        self.api
-            .set_mic
-            .is_some_and(|f| unsafe { f(self.handle, frame.as_ptr(), frame.len()) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .set_mic
+                .is_some_and(|f| unsafe { f(handle, frame.as_ptr(), frame.len()) != 0 })
     }
     pub fn microphone_buffer(&self, ms: u32) -> bool {
-        self.api
-            .mic_buffer
-            .is_some_and(|f| unsafe { f(self.handle, ms) != 0 })
+        let Ok(guard) = self.handle.read() else {
+            return false;
+        };
+        let handle = *guard;
+        handle != 0
+            && self
+                .api
+                .mic_buffer
+                .is_some_and(|f| unsafe { f(handle, ms) != 0 })
     }
     pub fn microphone_stats(&self) -> Option<[u64; 4]> {
+        let Ok(guard) = self.handle.read() else {
+            return None;
+        };
+        let handle = *guard;
+        if handle == 0 {
+            return None;
+        }
         let mut stats = [0; 4];
         self.api
             .mic_stats
-            .filter(|f| unsafe { f(self.handle, stats.as_mut_ptr(), stats.len()) != 0 })
+            .filter(|f| unsafe { f(handle, stats.as_mut_ptr(), stats.len()) != 0 })
             .map(|_| stats)
     }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.handle != 0 {
-            let _ = unsafe { (self.api.remove_device)(self.handle) };
-            self.handle = 0;
-        }
+        let _ = self.remove();
     }
 }
 
@@ -552,6 +633,69 @@ mod tests {
         drop(device);
         drop(server);
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    #[test]
+    fn native_and_compatible_controllers_export_their_own_hid_output_sizes() {
+        let _guard = SERVER_TEST.lock().unwrap();
+        for (pid, output_count) in [(PID_DUALSENSE, 47), (PID_DUALSENSE_EDGE, 63)] {
+            let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = reservation.local_addr().unwrap();
+            drop(reservation);
+            let server = Viiper::start(&address.to_string()).expect("start loopback USB/IP server");
+            let _device = server
+                .create_dualsense(VID_SONY, pid, false)
+                .expect("create virtual controller without attaching a Windows USB device");
+
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut import = [0; 40];
+            import[..4].copy_from_slice(&[0x01, 0x11, 0x80, 0x03]);
+            let bus_id = format!("{}-1", server.bus_id());
+            import[8..8 + bus_id.len()].copy_from_slice(bus_id.as_bytes());
+            stream.write_all(&import).unwrap();
+            let mut exported = [0; 320];
+            stream.read_exact(&mut exported).unwrap();
+            assert_eq!(exported[..8], [0x01, 0x11, 0, 3, 0, 0, 0, 0]);
+            assert_eq!(
+                u16::from_be_bytes(exported[310..312].try_into().unwrap()),
+                pid
+            );
+
+            let mut request = [0; 48];
+            request[3] = 1; // USB/IP CMD_SUBMIT
+            request[7] = 1; // Sequence number
+            let bus = u32::from_be_bytes(exported[296..300].try_into().unwrap());
+            let device = u32::from_be_bytes(exported[300..304].try_into().unwrap());
+            request[8..12].copy_from_slice(&((bus << 16) | device).to_be_bytes());
+            request[15] = 1; // USB/IP IN
+            request[24..28].copy_from_slice(&512u32.to_be_bytes());
+            request[32..36].copy_from_slice(&u32::MAX.to_be_bytes());
+            request[40..].copy_from_slice(&[0x81, 6, 0, 0x22, 3, 0, 0, 2]);
+            stream.write_all(&request).unwrap();
+            let mut reply = [0; 48];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(reply[..8], [0, 0, 0, 3, 0, 0, 0, 1]);
+            assert_eq!(reply[20..24], [0; 4]);
+            let length = u32::from_be_bytes(reply[24..28].try_into().unwrap()) as usize;
+            assert!((1..=512).contains(&length));
+            let mut descriptor = vec![0; length];
+            stream.read_exact(&mut descriptor).unwrap();
+            assert!(
+                descriptor
+                    .windows(7)
+                    .any(|item| item == [0x85, 2, 0x09, 0x23, 0x95, output_count, 0x91]),
+                "USB product {pid:04X} must advertise {output_count} output payload bytes"
+            );
+        }
     }
 
     #[test]

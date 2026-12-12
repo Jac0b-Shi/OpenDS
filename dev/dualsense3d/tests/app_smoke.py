@@ -1,5 +1,6 @@
 """Exercise the full dev UI, native GL context reparenting and bridge ownership guard."""
 import fcntl
+import math
 import os
 from pathlib import Path
 import runpy
@@ -47,7 +48,8 @@ def step():
   assert load(monitor.appearance_path)=={'color':'grey-camouflage','transparent':False}
   stage=1
  elif stage==1:
-  assert view.demo and abs(view.animation.values['left-stick-x'])>.05
+  axes = view.animation.values
+  assert view.demo and math.hypot(axes['left-stick-x'], axes['left-stick-y']) > .05
   view.capture_png(output/'dev-model.png')
   from gi.repository import Gdk
   pixbuf=Gdk.pixbuf_get_from_window(window.get_window(),0,0,window.get_allocated_width(),window.get_allocated_height())

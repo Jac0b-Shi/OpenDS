@@ -69,6 +69,9 @@ pub struct HidHide {
     handle: *mut c_void,
 }
 
+// 内核设备句柄可跨线程传递；并发访问由外层 `Mutex<Hider>` 串行化。
+unsafe impl Send for HidHide {}
+
 impl HidHide {
     pub fn open() -> Option<Self> {
         let path = wide(DEVICE_PATH);

@@ -219,8 +219,12 @@ func TestResetBarrierOnAltChange(t *testing.T) {
 	}
 
 	// Speaker alt 0 -> 1 fires exactly one barrier.
+	haptics, unsubHaptics := d.SubscribeHaptics()
+	defer unsubHaptics()
 	_, handled := d.HandleControl(0x01, 0x0B, 1, 1, 0, nil)
 	require.True(t, handled)
+	require.Len(t, haptics, 1)
+	require.True(t, (<-haptics).Reset)
 	select {
 	case ev := <-ch:
 		assert.True(t, ev.Reset)
@@ -237,15 +241,15 @@ func TestResetBarrierOnAltChange(t *testing.T) {
 	default:
 	}
 
-	// Mic alt 0 -> 1 fires as well.
+	// Opening and closing the mic flushes its own PCM only.
 	_, handled = d.HandleControl(0x01, 0x0B, 1, 2, 0, nil)
 	require.True(t, handled)
-	select {
-	case ev := <-ch:
-		assert.True(t, ev.Reset)
-	default:
-		t.Fatal("no barrier on mic alt change")
-	}
+	require.True(t, d.QueueMicrophonePCM(make([]byte, 192)))
+	require.NotNil(t, d.micBuffer)
+	d.setAltSetting(2, 0)
+	require.Nil(t, d.micBuffer)
+	require.Empty(t, ch)
+	require.Empty(t, haptics)
 
 	// Non-audio interface: no barrier.
 	_, handled = d.HandleControl(0x01, 0x0B, 1, 3, 0, nil)
