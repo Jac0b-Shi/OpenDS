@@ -11,7 +11,7 @@ USB attachment. It opts a standard DualSense into the wired profile observed
 in a real USB startup capture: no USB serial-number index, a 289-byte HID
 report descriptor without unsupported F6-F9 entries, and a 4ms full-speed HID
 interval. USB/IP Win2 translates that interval to high-speed bInterval 6.
-Default upstream profiles and Edge remain unchanged.
+The default standard profile and Edge USB descriptors remain unchanged.
 
 The new Go regression test compares the complete HID descriptor against the
 captured wired descriptor. OpenDS separately validates and removes the A3
@@ -37,13 +37,13 @@ GO-2026-5932 notice concerns the deprecated x/crypto/openpgp packages; these
 packages are not imported by lib/viiper. No USB descriptor or controller report
 format changes are made by the toolchain update.
 
-The same opt-in profile now paces raw interrupt IN completions using a
+The standard wired profile and Edge both pace raw interrupt IN completions using a
 capacity-one notification channel. A request waits for a fresh feeder report
 or cancellation rather than returning the same atomic snapshot in a busy
 loop. GET_REPORT remains an immediate snapshot query. USB descriptors and
 input bytes are unchanged. Tests cover pending-read cancellation, fresh
-publication wakeup, and a simultaneous GET_REPORT. Standard upstream and
-Edge profiles retain their prior scheduling. The host-facing USB server may
+publication wakeup, and a simultaneous GET_REPORT on both models. The default
+standard profile retains its prior scheduling. The host-facing USB server may
 still return its cached frame after the endpoint interval expires.
 
 Isochronous OUT transfers now reserve their USB frame window `[start, due)` in
@@ -92,9 +92,9 @@ The build record excludes this notes file from the source fingerprint to
 avoid a circular dependency on the DLL hash recorded here.
 
 <!-- BUILD-INFO:BEGIN -->
-DLL SHA-256: `3bb288d536132df1ebace8857aa0b09ae35f4977ac390f3102e927412118aa25`
+DLL SHA-256: `e480b7f50b146c5c6fa795b1ddb5f463fae131fd5e626ecbcf562e6d1f4483b2`
 
-Source SHA-256 (rules in build-info.json): `c0520f4658657abb8b32f60f18f8d50d99b7e3a27008d6dfdbcdd2146543f990`
+Source SHA-256 (rules in build-info.json): `87063f7cb18a2c3bfe59c59571205b88818c3c266676d2898f31ca028b2648f3`
 
 Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 

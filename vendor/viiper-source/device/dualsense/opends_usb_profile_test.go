@@ -34,9 +34,17 @@ func TestOpenDSPhysicalUSBProfileMatchesWiredCapture(t *testing.T) {
 }
 
 func TestOpenDSPacedInputWaitsForFreshFrameAndCancels(t *testing.T) {
-	d, err := new(nil, false)
+	t.Run("DualSense", func(t *testing.T) { checkPacedInput(t, false) })
+	t.Run("Edge", func(t *testing.T) { checkPacedInput(t, true) })
+}
+
+func checkPacedInput(t *testing.T, edge bool) {
+	t.Helper()
+	d, err := new(nil, edge)
 	require.NoError(t, err)
-	require.True(t, d.UsePhysicalUSBProfile())
+	if !edge {
+		require.True(t, d.UsePhysicalUSBProfile())
+	}
 	raw := make([]byte, InputReportSize)
 	raw[0] = ReportIDInput
 	require.True(t, d.SetRawInputReport(raw))
