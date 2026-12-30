@@ -1,6 +1,6 @@
 diff --git b/OPENDS-PATCH.md b/OPENDS-PATCH.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..51efbebf022ad5ae8af22b74251b35f72c2eb547
+index 0000000000000000000000000000000000000000..2bbc3f28e5ede0d25634d01d821403f8e1a1b4c4
 --- /dev/null
 +++ b/OPENDS-PATCH.md
 @@ -0,0 +1,102 @@
@@ -17,7 +17,7 @@ index 0000000000000000000000000000000000000000..51efbebf022ad5ae8af22b74251b35f7
 +in a real USB startup capture: no USB serial-number index, a 289-byte HID
 +report descriptor without unsupported F6-F9 entries, and a 4ms full-speed HID
 +interval. USB/IP Win2 translates that interval to high-speed bInterval 6.
-+Default upstream profiles and Edge remain unchanged.
++The default standard profile and Edge USB descriptors remain unchanged.
 +
 +The new Go regression test compares the complete HID descriptor against the
 +captured wired descriptor. OpenDS separately validates and removes the A3
@@ -43,13 +43,13 @@ index 0000000000000000000000000000000000000000..51efbebf022ad5ae8af22b74251b35f7
 +packages are not imported by lib/viiper. No USB descriptor or controller report
 +format changes are made by the toolchain update.
 +
-+The same opt-in profile now paces raw interrupt IN completions using a
++The standard wired profile and Edge both pace raw interrupt IN completions using a
 +capacity-one notification channel. A request waits for a fresh feeder report
 +or cancellation rather than returning the same atomic snapshot in a busy
 +loop. GET_REPORT remains an immediate snapshot query. USB descriptors and
 +input bytes are unchanged. Tests cover pending-read cancellation, fresh
-+publication wakeup, and a simultaneous GET_REPORT. Standard upstream and
-+Edge profiles retain their prior scheduling. The host-facing USB server may
++publication wakeup, and a simultaneous GET_REPORT on both models. The default
++standard profile retains its prior scheduling. The host-facing USB server may
 +still return its cached frame after the endpoint interval expires.
 +
 +Isochronous OUT transfers now reserve their USB frame window `[start, due)` in
@@ -98,9 +98,9 @@ index 0000000000000000000000000000000000000000..51efbebf022ad5ae8af22b74251b35f7
 +avoid a circular dependency on the DLL hash recorded here.
 +
 +<!-- BUILD-INFO:BEGIN -->
-+DLL SHA-256: `3bb288d536132df1ebace8857aa0b09ae35f4977ac390f3102e927412118aa25`
++DLL SHA-256: `e480b7f50b146c5c6fa795b1ddb5f463fae131fd5e626ecbcf562e6d1f4483b2`
 +
-+Source SHA-256 (rules in build-info.json): `c0520f4658657abb8b32f60f18f8d50d99b7e3a27008d6dfdbcdd2146543f990`
++Source SHA-256 (rules in build-info.json): `87063f7cb18a2c3bfe59c59571205b88818c3c266676d2898f31ca028b2648f3`
 +
 +Toolchain: go version go1.27.3 windows/amd64; gcc.exe (GCC) 16.2.0.
 +
@@ -241,7 +241,7 @@ index 4f9c5cc1a9859597bb3113f3fa6fda86df524b55..8ed3b630dbd4c2dd4ce4e6953d137c63
  
  const (
 diff --git a/device/dualsense/device.go b/device/dualsense/device.go
-index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb41bf9c780 100644
+index 37f532ee365ed86e761e816764ac97dd902466ba..0be6580d903d58a72a2c4aa73e42d0f6c8c817b6 100644
 --- a/device/dualsense/device.go
 +++ b/device/dualsense/device.go
 @@ -23,6 +23,9 @@ type DualSense struct {
@@ -350,7 +350,16 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  	}
  
  	devDesc := baseDeviceDescriptor()
-@@ -367,6 +375,7 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
+@@ -357,6 +365,8 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
+ 		},
+ 		metaState: metaState,
+ 		edge:      edge,
++		// Edge keeps its own descriptors but shares the wired profile's input pacing.
++		paceRaw: edge,
+ 	}
+ 
+ 	slog.Info("DualSense device instantiated",
+@@ -367,6 +377,7 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
  
  	d.inputState = NewInputState()
  	d.inputCh = make(chan *InputState, 1)
@@ -358,7 +367,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  	d.inputCh <- d.inputState
  	d.timestampBase = time.Now()
  
-@@ -465,6 +474,14 @@ func (d *DualSense) HandleTransfer(ctx context.Context, ep uint32, dir uint32, o
+@@ -465,6 +476,14 @@ func (d *DualSense) HandleTransfer(ctx context.Context, ep uint32, dir uint32, o
  		case 4:
  			// Raw passthrough wins when a feeder pipes real reports.
  			if raw := d.rawInputReport(); raw != nil {
@@ -373,7 +382,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  				return raw
  			}
  			select {
-@@ -583,6 +600,7 @@ func (d *DualSense) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex,
+@@ -583,6 +602,7 @@ func (d *DualSense) HandleControl(bmRequestType, bRequest uint8, wValue, wIndex,
  			case reportType == reportTypeFeature && reportID == featureIDCommand && len(data) >= 3:
  				d.subcommand[0] = data[1]
  				d.subcommand[1] = data[2]
@@ -381,7 +390,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  				return nil, true
  			case reportType == reportTypeFeature && reportID == featureIDEdgeHandshake && len(data) >= 64:
  				// Edge profile handshake: verbatim echo of the 0x20
-@@ -686,13 +704,11 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
+@@ -686,13 +706,11 @@ func (d *DualSense) setAltSetting(iface, alt uint8) {
  			// while closed but leaves queued Opus in place (up to
  			// ~80ms stale on reopen); the virtual device flushes
  			// instead.
@@ -397,7 +406,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  		d.fireSpeakerEvent(SpeakerEvent{Reset: true})
  		d.fireHapticsEvent(HapticsEvent{Reset: true})
  	}
-@@ -993,9 +1009,8 @@ func (d *DualSense) noteOutputMuteLight(fb OutputState) {
+@@ -993,9 +1011,8 @@ func (d *DualSense) noteOutputMuteLight(fb OutputState) {
  // Deliberately left zero (need a real-hardware capture to fill correctly,
  // not sample constants): b[11:16] touch timestamps, b[41:48] trigger
  // effect state echo, b[49] reserved marker (kept at the historical 0x10),
@@ -409,7 +418,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
  	b := make([]byte, InputReportSize)
  
-@@ -1009,8 +1024,12 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
+@@ -1009,8 +1026,12 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
  	b[5] = s.L2
  	b[6] = s.R2
  
@@ -422,7 +431,7 @@ index 37f532ee365ed86e761e816764ac97dd902466ba..8ac6558133917225351f8c9a3e9d9eb4
  
  	usbDPad := uint8(DPadUSBNeutral)
  	switch {
-@@ -1051,34 +1070,69 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
+@@ -1051,34 +1072,69 @@ func (d *DualSense) buildUSBInputReport(s *InputState, m *MetaState) []byte {
  	// i.e. -4C), and hid-playstation reads the same offset as Celsius.
  	b[32] = byte(int8(min(max(math.Round(m.TemperatureCelsius), -128), 127)))
  
@@ -939,10 +948,10 @@ index 0000000000000000000000000000000000000000..462380e2348546d0e55328c8bc6fc3e0
 +}
 diff --git b/device/dualsense/opends_usb_profile_test.go b/device/dualsense/opends_usb_profile_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..7cf3cc6e3ab45d516a7efb813b343091f4253817
+index 0000000000000000000000000000000000000000..30b2e1e951ed5d1a0e7c6ca74b56ab607a8a39af
 --- /dev/null
 +++ b/device/dualsense/opends_usb_profile_test.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,81 @@
 +package dualsense
 +
 +import (
@@ -979,9 +988,17 @@ index 0000000000000000000000000000000000000000..7cf3cc6e3ab45d516a7efb813b343091
 +}
 +
 +func TestOpenDSPacedInputWaitsForFreshFrameAndCancels(t *testing.T) {
-+	d, err := new(nil, false)
++	t.Run("DualSense", func(t *testing.T) { checkPacedInput(t, false) })
++	t.Run("Edge", func(t *testing.T) { checkPacedInput(t, true) })
++}
++
++func checkPacedInput(t *testing.T, edge bool) {
++	t.Helper()
++	d, err := new(nil, edge)
 +	require.NoError(t, err)
-+	require.True(t, d.UsePhysicalUSBProfile())
++	if !edge {
++		require.True(t, d.UsePhysicalUSBProfile())
++	}
 +	raw := make([]byte, InputReportSize)
 +	raw[0] = ReportIDInput
 +	require.True(t, d.SetRawInputReport(raw))

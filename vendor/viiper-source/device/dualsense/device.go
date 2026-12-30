@@ -365,6 +365,8 @@ func new(o *device.CreateOptions, edge bool) (*DualSense, error) {
 		},
 		metaState: metaState,
 		edge:      edge,
+		// Edge keeps its own descriptors but shares the wired profile's input pacing.
+		paceRaw: edge,
 	}
 
 	slog.Info("DualSense device instantiated",
