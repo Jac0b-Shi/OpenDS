@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -25,11 +26,15 @@ extern "system" {
     fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
 }
 
+#[cfg(windows)]
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
+#[cfg(windows)]
 const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
 
 /// 提升输入桥接读线程优先级，减少游戏高负载抢占导致的 HID 环形队列积压。
+#[cfg(windows)]
 struct InputPriorityGuard(Option<i32>);
+#[cfg(windows)]
 impl InputPriorityGuard {
     fn boost() -> Self {
         unsafe {
@@ -45,6 +50,7 @@ impl InputPriorityGuard {
         }
     }
 }
+#[cfg(windows)]
 impl Drop for InputPriorityGuard {
     fn drop(&mut self) {
         if let Some(prev) = self.0.take() {
@@ -1029,28 +1035,42 @@ impl InitialGuide {
 }
 
 fn set_bluetooth(enabled: bool, cancelled: impl Fn() -> bool) -> bool {
-    use std::os::windows::{ffi::OsStringExt, process::CommandExt};
-    use winapi::um::sysinfoapi::GetSystemDirectoryW;
-
-    let mut directory = vec![0u16; 32768];
-    let written =
-        unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
-    if written == 0 || written >= directory.len() || cancelled() {
+    if cancelled() {
         return false;
     }
-    let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..written]));
-    let powershell = system.join(r"WindowsPowerShell\v1.0");
-    let radio_state = if enabled { "On" } else { "Off" };
-    let command = format!(
-        "& {{\n{}\n}} -DesiredState {radio_state}",
-        include_str!("bluetooth_radio.ps1")
-    );
-    let Ok(mut child) = std::process::Command::new(powershell.join("powershell.exe"))
-        .env("PSModulePath", powershell.join("Modules"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
-        .creation_flags(0x08000000)
-        .spawn()
-    else {
+    #[cfg(target_os = "linux")]
+    let mut command_line = {
+        let mut command = std::process::Command::new("/usr/bin/bluetoothctl");
+        command.args(["power", if enabled { "on" } else { "off" }]);
+        command.stdout(std::process::Stdio::null());
+        command
+    };
+    #[cfg(windows)]
+    let mut command_line = {
+        use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+        use winapi::um::sysinfoapi::GetSystemDirectoryW;
+
+        let mut directory = vec![0u16; 32768];
+        let written =
+            unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
+        if written == 0 || written >= directory.len() || cancelled() {
+            return false;
+        }
+        let system = std::path::PathBuf::from(std::ffi::OsString::from_wide(&directory[..written]));
+        let powershell = system.join(r"WindowsPowerShell\v1.0");
+        let radio_state = if enabled { "On" } else { "Off" };
+        let command = format!(
+            "& {{\n{}\n}} -DesiredState {radio_state}",
+            include_str!("bluetooth_radio.ps1")
+        );
+        let mut command_line = std::process::Command::new(powershell.join("powershell.exe"));
+        command_line
+            .env("PSModulePath", powershell.join("Modules"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+            .creation_flags(0x08000000);
+        command_line
+    };
+    let Ok(mut child) = command_line.spawn() else {
         return false;
     };
     let start = Instant::now();
@@ -1510,6 +1530,7 @@ fn run_session(
         cfg.clone(),
     )?);
 
+    #[cfg(windows)]
     let _input_priority = InputPriorityGuard::boost();
     let session_frames_start = state.frames_out.load(Ordering::Relaxed);
     let mut raw = Vec::with_capacity(physical.input_len.max(78) as usize);

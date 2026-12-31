@@ -774,12 +774,15 @@ pub fn spawn(
     session.light_reset.store(true, Ordering::Release);
     spawn_with_sink(session, physical, running, cfg)
 }
+#[cfg(windows)]
 #[link(name = "avrt")]
 extern "system" {
     fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> *mut std::ffi::c_void;
     fn AvRevertMmThreadCharacteristics(handle: *mut std::ffi::c_void) -> i32;
 }
+#[cfg(windows)]
 struct AudioPriority(std::ptr::NonNull<std::ffi::c_void>);
+#[cfg(windows)]
 impl AudioPriority {
     fn register() -> Option<Self> {
         let task = [65, 117, 100, 105, 111, 0]; // L"Audio"
@@ -788,6 +791,7 @@ impl AudioPriority {
             .map(Self)
     }
 }
+#[cfg(windows)]
 impl Drop for AudioPriority {
     fn drop(&mut self) {
         unsafe {
@@ -856,10 +860,12 @@ fn spawn_with_sink<S: OutputSink>(
         .name("opends-output".into())
         .spawn(move || {
             let stats = session.stats.clone();
+            #[cfg(windows)]
             let _priority = cfg
                 .multimedia_priority
                 .then(AudioPriority::register)
                 .flatten();
+            #[cfg(windows)]
             stats
                 .mmcss_active
                 .store(_priority.is_some(), Ordering::Relaxed);
